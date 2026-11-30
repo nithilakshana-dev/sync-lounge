@@ -15,6 +15,7 @@ import {
 import ChatBox from './components/ChatBox';
 import ProfileModal from './components/ProfileModal';
 import CallOverlay from './components/CallOverlay';
+import MusicRoomModal from './components/MusicRoomModal';
 
 const API_URL = 'http://localhost:5000';
 const socket = io(API_URL, { autoConnect: false });
@@ -59,6 +60,11 @@ export default function App() {
   const [isVideoCall, setIsVideoCall] = useState(false);
   const [localStream, setLocalStream] = useState(null);
   const [remoteStream, setRemoteStream] = useState(null);
+
+  // Phase 4: Music Room States
+  const [musicRoomId, setMusicRoomId] = useState(null);
+  const [musicPeer, setMusicPeer] = useState(null);
+  const [incomingMusicInvite, setIncomingMusicInvite] = useState(null);
 
   useEffect(() => {
     localStorage.setItem('sync_lounge_unread', JSON.stringify(unreadCounts));
@@ -205,6 +211,10 @@ export default function App() {
       cleanupCall(false);
     });
 
+    socket.on('music:invited', ({ host, roomId }) => {
+      setIncomingMusicInvite({ host, roomId });
+    });
+
     return () => {
       socket.off('presence:update');
       socket.off('dm:incoming_contact');
@@ -214,6 +224,7 @@ export default function App() {
       socket.off('call:rejected');
       socket.off('call:ended');
       socket.off('call:unavailable');
+      socket.off('music:invited');
       peer.destroy();
       socket.disconnect();
     };
@@ -289,6 +300,25 @@ export default function App() {
       socket.emit('call:end', { targetUserId: callRemoteUser.id });
     }
     cleanupCall(true);
+  };
+
+  const handleOpenMusicRoom = () => {
+    if (!activePeer) return;
+    const roomId = `lounge-${[currentUser.id, activePeer.id].sort().join('-')}`;
+    setMusicPeer(activePeer);
+    setMusicRoomId(roomId);
+    socket.emit('music:invite', {
+      host: { id: currentUser.id, username: currentUser.username },
+      receiverId: activePeer.id,
+      roomId,
+    });
+  };
+
+  const handleAcceptMusicInvite = () => {
+    if (!incomingMusicInvite) return;
+    setMusicPeer(incomingMusicInvite.host);
+    setMusicRoomId(incomingMusicInvite.roomId);
+    setIncomingMusicInvite(null);
   };
 
   const handleAuthSubmit = async (e) => {
@@ -393,6 +423,8 @@ export default function App() {
     setUnreadCounts({});
     setActivePeer(null);
     setPreviewTheme(null);
+    setMusicRoomId(null);
+    setMusicPeer(null);
   };
 
   if (!currentUser) {
@@ -690,6 +722,7 @@ export default function App() {
             socket={socket}
             apiUrl={API_URL}
             onStartCall={handleStartCall}
+            onOpenMusicRoom={handleOpenMusicRoom}
             activeTheme={activeTheme}
           />
         ) : (
@@ -721,6 +754,44 @@ export default function App() {
         onReject={handleRejectCall}
         onEnd={handleEndCall}
       />
+
+      {incomingMusicInvite && (
+        <div className="fixed top-5 right-5 z-50 w-80 bg-zinc-900/95 backdrop-blur-md border border-emerald-500/40 rounded-2xl p-4 shadow-2xl animate-slide-in-right">
+          <p className="text-sm font-semibold text-zinc-100">
+            {incomingMusicInvite.host.username}
+          </p>
+          <p className="text-xs text-emerald-400 mt-0.5 mb-3">
+            Invited you to a Synchronized Music Room
+          </p>
+          <div className="grid grid-cols-2 gap-2">
+            <button
+              onClick={() => setIncomingMusicInvite(null)}
+              className="py-2 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-zinc-300 text-xs font-semibold cursor-pointer"
+            >
+              Ignore
+            </button>
+            <button
+              onClick={handleAcceptMusicInvite}
+              className="py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-zinc-950 text-xs font-semibold cursor-pointer"
+            >
+              Join Lounge
+            </button>
+          </div>
+        </div>
+      )}
+
+      {musicRoomId && (
+        <MusicRoomModal
+          roomId={musicRoomId}
+          currentUser={currentUser}
+          peerUser={musicPeer}
+          socket={socket}
+          onLeave={() => {
+            setMusicRoomId(null);
+            setMusicPeer(null);
+          }}
+        />
+      )}
     </div>
   );
 }
