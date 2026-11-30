@@ -17,7 +17,7 @@ import ProfileModal from './components/ProfileModal';
 import CallOverlay from './components/CallOverlay';
 import MusicRoomModal from './components/MusicRoomModal';
 
-const API_URL = 'http://localhost:5000';
+const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:5000';
 const socket = io(API_URL, { autoConnect: false });
 
 export default function App() {
