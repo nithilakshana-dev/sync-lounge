@@ -35,17 +35,25 @@ export default function App() {
   const [searchHandle, setSearchHandle] = useState('');
   const [searchError, setSearchError] = useState('');
   const [contacts, setContacts] = useState([]);
-  const [unreadFromIds, setUnreadFromIds] = useState([]);
+
+  const [unreadCounts, setUnreadCounts] = useState(() => {
+    const saved = localStorage.getItem('sync_lounge_unread');
+    return saved ? JSON.parse(saved) : {};
+  });
+
   const [activePeer, setActivePeer] = useState(null);
   const activePeerRef = useRef(null);
 
   const [isProfileOpen, setIsProfileOpen] = useState(false);
+  const [previewTheme, setPreviewTheme] = useState(null);
   const [copiedId, setCopiedId] = useState(false);
 
-  // WebRTC / PeerJS states
   const peerInstanceRef = useRef(null);
   const activeMediaCallRef = useRef(null);
-  const [myPeerId, setMyPeerId] = useState('');
+  const localStreamRef = useRef(null);
+  const pendingIncomingCallRef = useRef(null);
+  const myPeerIdRef = useRef('');
+
   const [callState, setCallState] = useState(null);
   const [callRemoteUser, setCallRemoteUser] = useState(null);
   const [isVideoCall, setIsVideoCall] = useState(false);
@@ -53,27 +61,46 @@ export default function App() {
   const [remoteStream, setRemoteStream] = useState(null);
 
   useEffect(() => {
+    localStorage.setItem('sync_lounge_unread', JSON.stringify(unreadCounts));
+  }, [unreadCounts]);
+
+  useEffect(() => {
     activePeerRef.current = activePeer;
     if (activePeer) {
-      setUnreadFromIds((prev) => prev.filter((id) => id !== activePeer.id));
+      setUnreadCounts((prev) => {
+        if (!prev[activePeer.id]) return prev;
+        const copy = { ...prev };
+        delete copy[activePeer.id];
+        return copy;
+      });
     }
   }, [activePeer]);
 
-  const cleanupCall = () => {
+  const cleanupCall = (animateExit = true) => {
     if (activeMediaCallRef.current) {
       activeMediaCallRef.current.close();
       activeMediaCallRef.current = null;
     }
-    setLocalStream((prev) => {
-      prev?.getTracks().forEach((t) => t.stop());
-      return null;
-    });
+    pendingIncomingCallRef.current = null;
+    if (localStreamRef.current) {
+      localStreamRef.current.getTracks().forEach((t) => t.stop());
+      localStreamRef.current = null;
+    }
+    setLocalStream(null);
     setRemoteStream(null);
-    setCallState(null);
-    setCallRemoteUser(null);
+
+    if (animateExit) {
+      setCallState((prev) => (prev && prev !== 'incoming' ? 'ending' : null));
+      setTimeout(() => {
+        setCallState(null);
+        setCallRemoteUser(null);
+      }, 480);
+    } else {
+      setCallState(null);
+      setCallRemoteUser(null);
+    }
   };
 
-  // Load existing DM conversations from database on login
   useEffect(() => {
     if (!currentUser) return;
 
@@ -97,47 +124,50 @@ export default function App() {
     peerInstanceRef.current = peer;
 
     peer.on('open', (id) => {
-      setMyPeerId(id);
+      myPeerIdRef.current = id;
     });
 
     peer.on('call', (incomingCall) => {
       activeMediaCallRef.current = incomingCall;
-      setLocalStream((currentLocal) => {
-        incomingCall.answer(currentLocal);
-        return currentLocal;
-      });
+
+      if (localStreamRef.current) {
+        incomingCall.answer(localStreamRef.current);
+      } else {
+        pendingIncomingCallRef.current = incomingCall;
+      }
+
       incomingCall.on('stream', (stream) => {
         setRemoteStream(stream);
         setCallState('connected');
       });
-      incomingCall.on('close', cleanupCall);
+      incomingCall.on('close', () => cleanupCall(true));
     });
 
     socket.on('presence:update', (ids) => {
       setOnlineUserIds(ids);
     });
 
-    // Auto-add incoming sender to sidebar + mark unread if chat isn't currently open
     socket.on('dm:incoming_contact', ({ sender, lastMessage }) => {
       setContacts((prev) => {
         const filtered = prev.filter((c) => c.id !== sender.id);
         return [{ ...sender, lastMessage }, ...filtered];
       });
-
-      if (activePeerRef.current?.id !== sender.id) {
-        setUnreadFromIds((prev) =>
-          prev.includes(sender.id) ? prev : [...prev, sender.id]
-        );
-      }
     });
 
-    // Also update lastMessage preview when sending a message
     socket.on('dm:receive', (msg) => {
-      const peerId =
-        msg.sender_id === currentUser.id ? msg.receiver_id : msg.sender_id;
+      const isIncoming = msg.receiver_id === currentUser.id;
+      const peerId = isIncoming ? msg.sender_id : msg.receiver_id;
+
       setContacts((prev) =>
         prev.map((c) => (c.id === peerId ? { ...c, lastMessage: msg.content } : c))
       );
+
+      if (isIncoming && activePeerRef.current?.id !== msg.sender_id) {
+        setUnreadCounts((prev) => ({
+          ...prev,
+          [msg.sender_id]: (prev[msg.sender_id] || 0) + 1,
+        }));
+      }
     });
 
     socket.on('call:incoming', ({ caller, isVideo }) => {
@@ -147,32 +177,32 @@ export default function App() {
     });
 
     socket.on('call:accepted', ({ receiverPeerId }) => {
-      setLocalStream((currentLocal) => {
-        if (peerInstanceRef.current && currentLocal) {
-          const mediaCall = peerInstanceRef.current.call(receiverPeerId, currentLocal);
-          activeMediaCallRef.current = mediaCall;
-          mediaCall.on('stream', (stream) => {
-            setRemoteStream(stream);
-            setCallState('connected');
-          });
-          mediaCall.on('close', cleanupCall);
-        }
-        return currentLocal;
-      });
+      if (peerInstanceRef.current && localStreamRef.current) {
+        const mediaCall = peerInstanceRef.current.call(
+          receiverPeerId,
+          localStreamRef.current
+        );
+        activeMediaCallRef.current = mediaCall;
+        mediaCall.on('stream', (stream) => {
+          setRemoteStream(stream);
+          setCallState('connected');
+        });
+        mediaCall.on('close', () => cleanupCall(true));
+      }
     });
 
     socket.on('call:rejected', () => {
       alert('Call was declined.');
-      cleanupCall();
+      cleanupCall(true);
     });
 
     socket.on('call:ended', () => {
-      cleanupCall();
+      cleanupCall(true);
     });
 
     socket.on('call:unavailable', ({ reason }) => {
       alert(reason || 'User is unavailable');
-      cleanupCall();
+      cleanupCall(false);
     });
 
     return () => {
@@ -190,12 +220,18 @@ export default function App() {
   }, [currentUser]);
 
   const handleStartCall = async (withVideo) => {
-    if (!activePeer || !myPeerId) return;
+    if (!activePeer) return;
+    if (!myPeerIdRef.current) {
+      alert('Call service is still connecting. Please try again in 2 seconds.');
+      return;
+    }
+
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: true,
         video: withVideo,
       });
+      localStreamRef.current = stream;
       setLocalStream(stream);
       setIsVideoCall(withVideo);
       setCallRemoteUser(activePeer);
@@ -208,11 +244,11 @@ export default function App() {
           full_handle: currentUser.full_handle,
         },
         receiverId: activePeer.id,
-        peerId: myPeerId,
+        peerId: myPeerIdRef.current,
         isVideo: withVideo,
       });
     } catch {
-      alert('Could not access microphone/camera. Please check browser permissions.');
+      alert('Could not access microphone/camera. Check browser permissions.');
     }
   };
 
@@ -222,12 +258,18 @@ export default function App() {
         audio: true,
         video: isVideoCall,
       });
+      localStreamRef.current = stream;
       setLocalStream(stream);
       setCallState('connected');
 
+      if (pendingIncomingCallRef.current) {
+        pendingIncomingCallRef.current.answer(stream);
+        pendingIncomingCallRef.current = null;
+      }
+
       socket.emit('call:accept', {
         callerId: callRemoteUser.id,
-        receiverPeerId: myPeerId,
+        receiverPeerId: myPeerIdRef.current,
       });
     } catch {
       alert('Could not access microphone/camera.');
@@ -239,14 +281,14 @@ export default function App() {
     if (callRemoteUser) {
       socket.emit('call:reject', { callerId: callRemoteUser.id });
     }
-    cleanupCall();
+    cleanupCall(false);
   };
 
   const handleEndCall = () => {
     if (callRemoteUser) {
       socket.emit('call:end', { targetUserId: callRemoteUser.id });
     }
-    cleanupCall();
+    cleanupCall(true);
   };
 
   const handleAuthSubmit = async (e) => {
@@ -334,6 +376,7 @@ export default function App() {
   const handleUpdateUser = (updatedUser) => {
     localStorage.setItem('sync_lounge_user', JSON.stringify(updatedUser));
     setCurrentUser(updatedUser);
+    setPreviewTheme(null);
   };
 
   const handleCopyMyId = () => {
@@ -343,12 +386,13 @@ export default function App() {
   };
 
   const handleLogout = () => {
-    cleanupCall();
+    cleanupCall(false);
     localStorage.removeItem('sync_lounge_user');
     setCurrentUser(null);
     setContacts([]);
-    setUnreadFromIds([]);
+    setUnreadCounts({});
     setActivePeer(null);
+    setPreviewTheme(null);
   };
 
   if (!currentUser) {
@@ -471,17 +515,34 @@ export default function App() {
     );
   }
 
-  const themeClasses =
-    currentUser?.theme === 'light'
-      ? 'bg-zinc-100 text-zinc-900'
-      : currentUser?.theme === 'midnight'
-      ? 'bg-black text-zinc-100'
-      : 'bg-zinc-950 text-zinc-100';
+  const activeTheme = previewTheme || currentUser?.theme || 'dark';
+  const isLight = activeTheme === 'light';
+  const isMidnight = activeTheme === 'midnight';
 
   return (
-    <div className={`h-screen flex overflow-hidden ${themeClasses}`}>
-      <aside className="w-80 bg-zinc-900 border-r border-zinc-800 flex flex-col text-zinc-100">
-        <div className="p-4 border-b border-zinc-800 flex items-center justify-between">
+    <div
+      className={`h-screen flex overflow-hidden transition-colors duration-200 ${
+        isLight
+          ? 'bg-zinc-100 text-zinc-900'
+          : isMidnight
+          ? 'bg-black text-zinc-100'
+          : 'bg-zinc-950 text-zinc-100'
+      }`}
+    >
+      <aside
+        className={`w-80 border-r flex flex-col transition-colors duration-200 ${
+          isLight
+            ? 'bg-white border-zinc-200 text-zinc-900'
+            : isMidnight
+            ? 'bg-zinc-950 border-zinc-900 text-zinc-100'
+            : 'bg-zinc-900 border-zinc-800 text-zinc-100'
+        }`}
+      >
+        <div
+          className={`p-4 border-b flex items-center justify-between ${
+            isLight ? 'border-zinc-200' : 'border-zinc-800'
+          }`}
+        >
           <div>
             <div className="flex items-center gap-2">
               <span className="w-2.5 h-2.5 rounded-full bg-emerald-400 animate-pulse" />
@@ -490,10 +551,10 @@ export default function App() {
               <button
                 onClick={handleCopyMyId}
                 title="Copy Username"
-                className="p-1 text-zinc-400 hover:text-emerald-400 rounded transition cursor-pointer"
+                className="p-1 text-zinc-400 hover:text-emerald-500 rounded transition cursor-pointer"
               >
                 {copiedId ? (
-                  <Check className="w-3.5 h-3.5 text-emerald-400" />
+                  <Check className="w-3.5 h-3.5 text-emerald-500" />
                 ) : (
                   <Copy className="w-3.5 h-3.5" />
                 )}
@@ -508,21 +569,28 @@ export default function App() {
             <button
               onClick={() => setIsProfileOpen(true)}
               title="Profile & Settings"
-              className="p-2 text-zinc-400 hover:text-emerald-400 rounded-lg hover:bg-zinc-800 transition cursor-pointer"
+              className={`p-2 text-zinc-400 hover:text-emerald-500 rounded-lg transition cursor-pointer ${
+                isLight ? 'hover:bg-zinc-100' : 'hover:bg-zinc-800'
+              }`}
             >
               <Settings className="w-4 h-4" />
             </button>
             <button
               onClick={handleLogout}
               title="Log Out"
-              className="p-2 text-zinc-400 hover:text-red-400 rounded-lg hover:bg-zinc-800 transition cursor-pointer"
+              className={`p-2 text-zinc-400 hover:text-red-400 rounded-lg transition cursor-pointer ${
+                isLight ? 'hover:bg-zinc-100' : 'hover:bg-zinc-800'
+              }`}
             >
               <LogOut className="w-4 h-4" />
             </button>
           </div>
         </div>
 
-        <form onSubmit={handleSearchUser} className="p-3 border-b border-zinc-800">
+        <form
+          onSubmit={handleSearchUser}
+          className={`p-3 border-b ${isLight ? 'border-zinc-200' : 'border-zinc-800'}`}
+        >
           <div className="relative">
             <Search className="w-4 h-4 text-zinc-500 absolute left-3 top-3" />
             <input
@@ -530,7 +598,11 @@ export default function App() {
               placeholder="Search username (e.g. sanjay)"
               value={searchHandle}
               onChange={(e) => setSearchHandle(e.target.value)}
-              className="w-full bg-zinc-950 border border-zinc-800 rounded-xl pl-9 pr-3 py-2 text-sm focus:outline-none focus:border-emerald-500"
+              className={`w-full border rounded-xl pl-9 pr-3 py-2 text-sm focus:outline-none focus:border-emerald-500 ${
+                isLight
+                  ? 'bg-zinc-100 border-zinc-200 text-zinc-900'
+                  : 'bg-zinc-950 border-zinc-800 text-zinc-100'
+              }`}
             />
           </div>
           {searchError && (
@@ -548,35 +620,60 @@ export default function App() {
             contacts.map((person) => {
               const isOnline = onlineUserIds.includes(person.id);
               const isSelected = activePeer?.id === person.id;
-              const hasUnread = unreadFromIds.includes(person.id);
+              const unreadCount = unreadCounts[person.id] || 0;
               return (
                 <button
                   key={person.id}
                   onClick={() => setActivePeer(person)}
                   className={`w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-left transition cursor-pointer ${
-                    isSelected ? 'bg-zinc-800 text-white' : 'hover:bg-zinc-800/50 text-zinc-300'
+                    isSelected
+                      ? isLight
+                        ? 'bg-zinc-200 text-zinc-900'
+                        : 'bg-zinc-800 text-white'
+                      : unreadCount > 0
+                      ? 'bg-emerald-500/10 border border-emerald-500/20'
+                      : isLight
+                      ? 'hover:bg-zinc-100 text-zinc-700'
+                      : 'hover:bg-zinc-800/50 text-zinc-300'
                   }`}
                 >
                   <div className="min-w-0 pr-2">
                     <div className="flex items-center gap-2">
-                      <span className="text-sm font-medium">{person.username}</span>
-                      {hasUnread && (
-                        <span className="px-1.5 py-0.5 text-[10px] font-bold bg-emerald-500 text-zinc-950 rounded-full">
-                          NEW
-                        </span>
-                      )}
+                      <span
+                        className={`text-sm ${
+                          unreadCount > 0 ? 'font-bold text-emerald-400' : 'font-medium'
+                        }`}
+                      >
+                        {person.username}
+                      </span>
                     </div>
                     {person.lastMessage && (
-                      <p className="text-xs text-zinc-500 truncate mt-0.5">
+                      <p
+                        className={`text-xs truncate mt-0.5 ${
+                          unreadCount > 0
+                            ? isLight
+                              ? 'text-zinc-900 font-semibold'
+                              : 'text-zinc-200 font-semibold'
+                            : 'text-zinc-500'
+                        }`}
+                      >
                         {person.lastMessage}
                       </p>
                     )}
                   </div>
-                  <span
-                    className={`w-2 h-2 shrink-0 rounded-full ${
-                      isOnline ? 'bg-emerald-400' : 'bg-zinc-600'
-                    }`}
-                  />
+
+                  <div className="flex items-center gap-2 shrink-0">
+                    {unreadCount > 0 && (
+                      <span className="min-w-5 h-5 px-1.5 rounded-full bg-emerald-500 text-zinc-950 text-[11px] font-bold flex items-center justify-center">
+                        {unreadCount}
+                      </span>
+                    )}
+                    <span
+                      className={`w-2 h-2 rounded-full ${
+                        isOnline ? 'bg-emerald-400' : 'bg-zinc-500'
+                      }`}
+                    />
+                  </div>
                 </button>
               );
             })
@@ -593,6 +690,7 @@ export default function App() {
             socket={socket}
             apiUrl={API_URL}
             onStartCall={handleStartCall}
+            activeTheme={activeTheme}
           />
         ) : (
           <div className="flex-1 flex items-center justify-center">
@@ -608,6 +706,7 @@ export default function App() {
           currentUser={currentUser}
           onClose={() => setIsProfileOpen(false)}
           onUpdateUser={handleUpdateUser}
+          onPreviewTheme={(t) => setPreviewTheme(t)}
           apiUrl={API_URL}
         />
       )}

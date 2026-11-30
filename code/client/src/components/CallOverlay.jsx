@@ -10,7 +10,7 @@ import {
 } from 'lucide-react';
 
 export default function CallOverlay({
-  callState,
+  callState, // 'incoming' | 'calling' | 'connected' | 'ending'
   remoteUser,
   isVideo,
   localStream,
@@ -21,15 +21,22 @@ export default function CallOverlay({
 }) {
   const [micMuted, setMicMuted] = useState(false);
   const [camOff, setCamOff] = useState(!isVideo);
+  const [seconds, setSeconds] = useState(0);
+
   const localVideoRef = useRef(null);
   const remoteVideoRef = useRef(null);
   const remoteAudioRef = useRef(null);
 
   useEffect(() => {
+    setCamOff(!isVideo);
+    setMicMuted(false);
+  }, [isVideo, callState]);
+
+  useEffect(() => {
     if (localVideoRef.current && localStream) {
       localVideoRef.current.srcObject = localStream;
     }
-  }, [localStream, callState]);
+  }, [localStream, callState, camOff]);
 
   useEffect(() => {
     if (remoteVideoRef.current && remoteStream) {
@@ -39,6 +46,25 @@ export default function CallOverlay({
       remoteAudioRef.current.srcObject = remoteStream;
     }
   }, [remoteStream, callState]);
+
+  useEffect(() => {
+    if (callState !== 'connected') {
+      setSeconds(0);
+      return;
+    }
+    const timer = setInterval(() => {
+      setSeconds((s) => s + 1);
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [callState]);
+
+  const formatDuration = (totalSecs) => {
+    const mins = Math.floor(totalSecs / 60)
+      .toString()
+      .padStart(2, '0');
+    const secs = (totalSecs % 60).toString().padStart(2, '0');
+    return `${mins}:${secs}`;
+  };
 
   const toggleMic = () => {
     if (!localStream) return;
@@ -60,16 +86,20 @@ export default function CallOverlay({
 
   if (callState === 'incoming') {
     return (
-      <div className="fixed top-5 right-5 z-50 w-80 bg-zinc-900 border border-emerald-500/40 rounded-2xl p-4 shadow-2xl animate-bounce">
-        <div className="flex items-center gap-3 mb-4">
-          <div className="w-11 h-11 rounded-full bg-emerald-500/20 text-emerald-400 flex items-center justify-center font-bold text-lg">
-            {remoteUser.username[0].toUpperCase()}
+      <div className="fixed top-5 right-5 z-50 w-80 bg-zinc-900/95 backdrop-blur-md border border-emerald-500/40 rounded-2xl p-4 shadow-2xl animate-slide-in-right">
+        <div className="flex items-center gap-3.5 mb-4">
+          <div className="relative flex items-center justify-center w-12 h-12">
+            <span className="absolute inset-0 rounded-full bg-emerald-500/30 animate-sonar" />
+            <div className="relative w-11 h-11 rounded-full bg-emerald-500/20 text-emerald-400 border border-emerald-500/40 flex items-center justify-center font-bold text-lg">
+              {remoteUser.username[0].toUpperCase()}
+            </div>
           </div>
           <div>
             <p className="text-sm font-semibold text-zinc-100">
               {remoteUser.username}
             </p>
-            <p className="text-xs text-emerald-400">
+            <p className="text-xs text-emerald-400 flex items-center gap-1.5 mt-0.5">
+              <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-ping" />
               Incoming {isVideo ? 'Video' : 'Voice'} Call...
             </p>
           </div>
@@ -77,16 +107,16 @@ export default function CallOverlay({
         <div className="grid grid-cols-2 gap-2.5">
           <button
             onClick={onReject}
-            className="flex items-center justify-center gap-1.5 py-2.5 rounded-xl bg-red-500/15 hover:bg-red-500/25 text-red-400 text-xs font-semibold transition cursor-pointer"
+            className="flex items-center justify-center gap-1.5 py-2.5 rounded-xl bg-red-500/15 hover:bg-red-500/25 text-red-400 text-xs font-semibold transition-all duration-150 active:scale-95 cursor-pointer"
           >
             <PhoneOff className="w-4 h-4" />
             Decline
           </button>
           <button
             onClick={onAccept}
-            className="flex items-center justify-center gap-1.5 py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-zinc-950 text-xs font-semibold transition cursor-pointer"
+            className="flex items-center justify-center gap-1.5 py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-zinc-950 text-xs font-semibold shadow-lg shadow-emerald-500/20 transition-all duration-150 active:scale-95 cursor-pointer"
           >
-            <Phone className="w-4 h-4" />
+            <Phone className="w-4 h-4 animate-pulse" />
             Accept
           </button>
         </div>
@@ -94,46 +124,97 @@ export default function CallOverlay({
     );
   }
 
+  const isEnding = callState === 'ending';
+
   return (
-    <div className="fixed inset-0 z-50 bg-zinc-950/95 backdrop-blur-md flex flex-col items-center justify-between p-6">
+    <div
+      className={`fixed inset-0 z-50 bg-zinc-950/95 backdrop-blur-md flex flex-col items-center justify-between p-6 ${
+        isEnding ? 'animate-modal-exit pointer-events-none' : 'animate-modal-enter'
+      }`}
+    >
       <audio ref={remoteAudioRef} autoPlay playsInline />
 
       <div className="text-center mt-2">
         <h3 className="text-lg font-semibold text-zinc-100">
           {remoteUser.username}
         </h3>
-        <p className="text-xs text-emerald-400 mt-0.5">
-          {callState === 'calling' ? 'Ringing...' : 'Connected • End-to-End P2P'}
+        <p
+          className={`text-xs mt-0.5 font-medium transition-colors duration-300 ${
+            isEnding
+              ? 'text-red-400'
+              : callState === 'calling'
+              ? 'text-amber-400'
+              : 'text-emerald-400'
+          }`}
+        >
+          {isEnding
+            ? 'Call Ended'
+            : callState === 'calling'
+            ? 'Ringing...'
+            : `Connected • ${formatDuration(seconds)}`}
         </p>
       </div>
 
-      <div className="relative w-full max-w-4xl flex-1 my-6 rounded-2xl bg-zinc-900 border border-zinc-800 overflow-hidden flex items-center justify-center">
-        {isVideo && remoteStream ? (
+      <div
+        className={`relative w-full max-w-4xl flex-1 my-6 rounded-2xl bg-zinc-900 border overflow-hidden flex items-center justify-center transition-colors duration-300 ${
+          isEnding
+            ? 'border-red-500/30'
+            : callState === 'connected'
+            ? 'border-emerald-500/30'
+            : 'border-zinc-800'
+        }`}
+      >
+        {isVideo && remoteStream && !isEnding ? (
           <video
             ref={remoteVideoRef}
             autoPlay
             playsInline
-            className="w-full h-full object-cover"
+            className="w-full h-full object-cover animate-modal-enter"
           />
         ) : (
           <div className="flex flex-col items-center">
-            <div className="w-24 h-24 rounded-full bg-emerald-500/15 text-emerald-400 flex items-center justify-center font-bold text-3xl mb-3 ring-4 ring-emerald-500/20">
-              {remoteUser.username[0].toUpperCase()}
+            <div className="relative flex items-center justify-center w-28 h-28 mb-4">
+              {callState === 'calling' && (
+                <>
+                  <span className="absolute inset-0 rounded-full bg-emerald-500/20 animate-sonar" />
+                  <span className="absolute inset-0 rounded-full bg-emerald-500/15 animate-sonar-delayed" />
+                </>
+              )}
+              <div
+                className={`relative w-24 h-24 rounded-full flex items-center justify-center font-bold text-3xl transition-all duration-300 ${
+                  isEnding
+                    ? 'bg-red-500/15 text-red-400 ring-4 ring-red-500/20 scale-95'
+                    : 'bg-emerald-500/15 text-emerald-400 ring-4 ring-emerald-500/20'
+                }`}
+              >
+                {remoteUser.username[0].toUpperCase()}
+              </div>
             </div>
+
             <div className="flex items-center gap-1.5 text-xs text-zinc-400">
-              <Volume2 className="w-4 h-4 text-emerald-400 animate-pulse" />
-              <span>{callState === 'calling' ? 'Waiting for answer...' : 'Voice Active'}</span>
+              {isEnding ? (
+                <span className="text-red-400 font-medium">Disconnecting stream...</span>
+              ) : (
+                <>
+                  <Volume2 className="w-4 h-4 text-emerald-400 animate-pulse" />
+                  <span>
+                    {callState === 'calling'
+                      ? 'Waiting for answer...'
+                      : 'Voice Active'}
+                  </span>
+                </>
+              )}
             </div>
           </div>
         )}
 
-        {isVideo && localStream && !camOff && (
+        {isVideo && localStream && !camOff && !isEnding && (
           <video
             ref={localVideoRef}
             autoPlay
             muted
             playsInline
-            className="w-44 h-32 object-cover rounded-xl border-2 border-zinc-700 shadow-xl absolute bottom-4 right-4 bg-black"
+            className="w-44 h-32 object-cover rounded-xl border-2 border-zinc-700 shadow-xl absolute bottom-4 right-4 bg-black animate-slide-in-right"
           />
         )}
       </div>
@@ -141,8 +222,9 @@ export default function CallOverlay({
       <div className="flex items-center gap-4 mb-2">
         <button
           onClick={toggleMic}
+          disabled={isEnding}
           title={micMuted ? 'Unmute Mic' : 'Mute Mic'}
-          className={`p-4 rounded-full transition cursor-pointer ${
+          className={`p-4 rounded-full transition-all duration-150 active:scale-90 cursor-pointer ${
             micMuted
               ? 'bg-red-500/20 text-red-400 border border-red-500/30'
               : 'bg-zinc-800 hover:bg-zinc-700 text-zinc-100'
@@ -154,8 +236,9 @@ export default function CallOverlay({
         {isVideo && (
           <button
             onClick={toggleCam}
+            disabled={isEnding}
             title={camOff ? 'Turn Camera On' : 'Turn Camera Off'}
-            className={`p-4 rounded-full transition cursor-pointer ${
+            className={`p-4 rounded-full transition-all duration-150 active:scale-90 cursor-pointer ${
               camOff
                 ? 'bg-red-500/20 text-red-400 border border-red-500/30'
                 : 'bg-zinc-800 hover:bg-zinc-700 text-zinc-100'
@@ -167,8 +250,9 @@ export default function CallOverlay({
 
         <button
           onClick={onEnd}
+          disabled={isEnding}
           title="End Call"
-          className="p-4 rounded-full bg-red-500 hover:bg-red-400 text-white shadow-lg shadow-red-500/20 transition cursor-pointer"
+          className="p-4 rounded-full bg-red-500 hover:bg-red-400 text-white shadow-lg shadow-red-500/25 transition-all duration-150 active:scale-90 cursor-pointer"
         >
           <PhoneOff className="w-5 h-5" />
         </button>

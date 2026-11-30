@@ -14,6 +14,7 @@ export default function ProfileModal({
   currentUser,
   onClose,
   onUpdateUser,
+  onPreviewTheme,
   apiUrl,
 }) {
   const [username, setUsername] = useState(currentUser.username || '');
@@ -29,9 +30,23 @@ export default function ProfileModal({
   const [saving, setSaving] = useState(false);
 
   const handleCopyId = () => {
-    navigator.clipboard.writeText(currentUser.full_handle);
+    navigator.clipboard.writeText(currentUser.username);
     setCopied(true);
     setTimeout(() => setCopied(false), 2000);
+  };
+
+  const handleSelectTheme = (selectedTheme) => {
+    setTheme(selectedTheme);
+    if (onPreviewTheme) {
+      onPreviewTheme(selectedTheme);
+    }
+  };
+
+  const handleCancelAndClose = () => {
+    if (onPreviewTheme) {
+      onPreviewTheme(currentUser.theme || 'dark');
+    }
+    onClose();
   };
 
   const handleSaveProfile = async (e) => {
@@ -49,7 +64,8 @@ export default function ProfileModal({
       if (!res.ok) throw new Error(data.error || 'Update failed');
 
       onUpdateUser(data);
-      setStatusMsg({ type: 'success', text: 'Profile and theme saved!' });
+      if (onPreviewTheme) onPreviewTheme(null);
+      setStatusMsg({ type: 'success', text: 'Profile and theme confirmed!' });
     } catch (err) {
       setStatusMsg({ type: 'error', text: err.message });
     } finally {
@@ -76,7 +92,7 @@ export default function ProfileModal({
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Password update failed');
 
-      onUpdateUser({ ...currentUser, is_guest: false, has_password: true });
+      onUpdateUser({ ...currentUser, is_guest: false });
       setCurrentPassword('');
       setNewPassword('');
       setConfirmPassword('');
@@ -101,14 +117,11 @@ export default function ProfileModal({
 
   return (
     <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
-      <div className="w-full max-w-lg bg-zinc-900 border border-zinc-800 rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
-        {/* Header */}
+      <div className="w-full max-w-lg bg-zinc-900 border border-zinc-800 rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh] text-zinc-100">
         <div className="px-6 py-4 border-b border-zinc-800 flex items-center justify-between">
-          <h2 className="text-lg font-semibold text-zinc-100">
-            Account & Settings
-          </h2>
+          <h2 className="text-lg font-semibold">Account & Settings</h2>
           <button
-            onClick={onClose}
+            onClick={handleCancelAndClose}
             className="p-2 rounded-lg text-zinc-400 hover:text-white hover:bg-zinc-800 transition cursor-pointer"
           >
             <X className="w-4 h-4" />
@@ -116,7 +129,6 @@ export default function ProfileModal({
         </div>
 
         <div className="p-6 overflow-y-auto space-y-6">
-          {/* Status Banner */}
           {statusMsg.text && (
             <div
               className={`px-4 py-3 rounded-xl text-xs font-medium border ${
@@ -129,7 +141,6 @@ export default function ProfileModal({
             </div>
           )}
 
-          {/* Account Identity Card */}
           <div className="p-4 rounded-xl bg-zinc-950 border border-zinc-800 flex items-center justify-between">
             <div className="flex items-center gap-3.5">
               <div className="w-12 h-12 rounded-full bg-emerald-500/15 text-emerald-400 flex items-center justify-center font-bold text-lg">
@@ -138,11 +149,14 @@ export default function ProfileModal({
               <div>
                 <div className="flex items-center gap-2">
                   <span className="font-semibold text-zinc-100">
-                    {currentUser.full_handle}
+                    {currentUser.username}
+                  </span>
+                  <span className="text-xs text-zinc-500">
+                    #{currentUser.tag_code}
                   </span>
                   <button
                     onClick={handleCopyId}
-                    title="Copy Full ID"
+                    title="Copy Username"
                     className="p-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 text-zinc-400 hover:text-emerald-400 transition cursor-pointer"
                   >
                     {copied ? (
@@ -155,7 +169,7 @@ export default function ProfileModal({
                 <div className="flex items-center gap-3 text-xs text-zinc-500 mt-1">
                   <span className="flex items-center gap-1">
                     <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
-                    {currentUser.is_guest ? 'Guest Account' : 'Registered Account'}
+                    {currentUser.is_guest ? 'Guest Account' : 'Verified Account'}
                   </span>
                   <span className="flex items-center gap-1">
                     <Calendar className="w-3.5 h-3.5" />
@@ -166,7 +180,6 @@ export default function ProfileModal({
             </div>
           </div>
 
-          {/* Section 1: Profile & Theme */}
           <form onSubmit={handleSaveProfile} className="space-y-4">
             <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-zinc-400">
               <User className="w-3.5 h-3.5" />
@@ -175,7 +188,7 @@ export default function ProfileModal({
 
             <div>
               <label className="block text-xs text-zinc-400 mb-1">
-                Display Name (Tag #{currentUser.tag_code} stays fixed)
+                Unique Username
               </label>
               <input
                 type="text"
@@ -201,10 +214,17 @@ export default function ProfileModal({
             </div>
 
             <div>
-              <label className="flex items-center gap-1.5 text-xs text-zinc-400 mb-2">
-                <Palette className="w-3.5 h-3.5" />
-                App Theme
-              </label>
+              <div className="flex items-center justify-between mb-2">
+                <label className="flex items-center gap-1.5 text-xs text-zinc-400">
+                  <Palette className="w-3.5 h-3.5" />
+                  App Theme (Click to Preview)
+                </label>
+                {theme !== (currentUser.theme || 'dark') && (
+                  <span className="text-[11px] text-amber-400">
+                    Previewing — click Confirm to save
+                  </span>
+                )}
+              </div>
               <div className="grid grid-cols-3 gap-2">
                 {[
                   { id: 'dark', label: 'Zinc Dark' },
@@ -214,7 +234,7 @@ export default function ProfileModal({
                   <button
                     type="button"
                     key={opt.id}
-                    onClick={() => setTheme(opt.id)}
+                    onClick={() => handleSelectTheme(opt.id)}
                     className={`py-2.5 px-3 rounded-xl text-xs font-medium border transition cursor-pointer ${
                       theme === opt.id
                         ? 'bg-emerald-500/15 border-emerald-500 text-emerald-400'
@@ -227,18 +247,28 @@ export default function ProfileModal({
               </div>
             </div>
 
-            <button
-              type="submit"
-              disabled={saving}
-              className="w-full bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-semibold py-2.5 rounded-xl text-sm transition cursor-pointer"
-            >
-              Save Profile & Theme
-            </button>
+            <div className="flex gap-2">
+              {theme !== (currentUser.theme || 'dark') && (
+                <button
+                  type="button"
+                  onClick={() => handleSelectTheme(currentUser.theme || 'dark')}
+                  className="px-4 py-2.5 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-zinc-300 text-xs font-medium transition cursor-pointer"
+                >
+                  Reset
+                </button>
+              )}
+              <button
+                type="submit"
+                disabled={saving}
+                className="flex-1 bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-semibold py-2.5 rounded-xl text-sm transition cursor-pointer"
+              >
+                {saving ? 'Saving...' : 'Confirm & Save Profile'}
+              </button>
+            </div>
           </form>
 
           <hr className="border-zinc-800" />
 
-          {/* Section 2: Password Setup / Reset */}
           <form onSubmit={handlePasswordReset} className="space-y-3">
             <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-zinc-400">
               <Lock className="w-3.5 h-3.5" />
@@ -248,7 +278,7 @@ export default function ProfileModal({
             {!currentUser.is_guest && (
               <input
                 type="password"
-                placeholder="Current password (leave blank if setting first time)"
+                placeholder="Current password"
                 value={currentPassword}
                 onChange={(e) => setCurrentPassword(e.target.value)}
                 className="w-full bg-zinc-950 border border-zinc-800 rounded-xl px-3.5 py-2.5 text-sm text-zinc-100 focus:outline-none focus:border-emerald-500"

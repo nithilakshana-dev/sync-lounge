@@ -7,6 +7,8 @@ export default function ChatBox({
   isPeerOnline,
   socket,
   apiUrl,
+  onStartCall,
+  activeTheme = 'dark',
 }) {
   const [messages, setMessages] = useState([]);
   const [text, setText] = useState('');
@@ -93,25 +95,46 @@ export default function ChatBox({
     setText('');
   };
 
+  const isLight = activeTheme === 'light';
+  const isMidnight = activeTheme === 'midnight';
+
   return (
-    <div className="flex-1 flex flex-col h-full bg-zinc-950">
-      <header className="h-16 px-6 border-b border-zinc-800 flex items-center justify-between bg-zinc-900/50">
+    <div
+      className={`flex-1 flex flex-col h-full transition-colors duration-200 ${
+        isLight
+          ? 'bg-zinc-50 text-zinc-900'
+          : isMidnight
+          ? 'bg-black text-zinc-100'
+          : 'bg-zinc-950 text-zinc-100'
+      }`}
+    >
+      <header
+        className={`h-16 px-6 border-b flex items-center justify-between ${
+          isLight
+            ? 'bg-white border-zinc-200'
+            : isMidnight
+            ? 'bg-zinc-950 border-zinc-900'
+            : 'bg-zinc-900/50 border-zinc-800'
+        }`}
+      >
         <div className="flex items-center gap-3">
           <div className="relative">
-            <div className="w-9 h-9 rounded-full bg-emerald-500/15 text-emerald-400 flex items-center justify-center font-bold text-sm">
+            <div className="w-9 h-9 rounded-full bg-emerald-500/15 text-emerald-500 flex items-center justify-center font-bold text-sm">
               {activePeer.username[0].toUpperCase()}
             </div>
             <span
-              className={`w-2.5 h-2.5 rounded-full border-2 border-zinc-900 absolute bottom-0 right-0 ${
-                isPeerOnline ? 'bg-emerald-400' : 'bg-zinc-600'
+              className={`w-2.5 h-2.5 rounded-full border-2 ${
+                isLight ? 'border-white' : 'border-zinc-900'
+              } absolute bottom-0 right-0 ${
+                isPeerOnline ? 'bg-emerald-400' : 'bg-zinc-500'
               }`}
             />
           </div>
           <div>
-            <h2 className="font-semibold text-sm">{activePeer.full_handle}</h2>
-            <p className="text-xs text-zinc-400">
+            <h2 className="font-semibold text-sm">{activePeer.username}</h2>
+            <p className="text-xs text-zinc-500">
               {peerTyping ? (
-                <span className="text-emerald-400">typing...</span>
+                <span className="text-emerald-500 font-medium">typing...</span>
               ) : isPeerOnline ? (
                 'Online'
               ) : (
@@ -123,20 +146,32 @@ export default function ChatBox({
 
         <div className="flex items-center gap-2">
           <button
-            title="Voice Call (Phase 3)"
-            className="p-2.5 rounded-xl bg-zinc-900 hover:bg-zinc-800 text-zinc-300 border border-zinc-800 transition cursor-pointer"
+            onClick={() => onStartCall(false)}
+            disabled={!isPeerOnline}
+            title={isPeerOnline ? 'Start Voice Call' : 'User is offline'}
+            className={`p-2.5 rounded-xl border transition cursor-pointer disabled:opacity-40 ${
+              isLight
+                ? 'bg-zinc-100 hover:bg-zinc-200 text-zinc-700 border-zinc-200'
+                : 'bg-zinc-900 hover:bg-zinc-800 text-zinc-300 border-zinc-800'
+            }`}
           >
             <Phone className="w-4 h-4" />
           </button>
           <button
-            title="Video Call (Phase 3)"
-            className="p-2.5 rounded-xl bg-zinc-900 hover:bg-zinc-800 text-zinc-300 border border-zinc-800 transition cursor-pointer"
+            onClick={() => onStartCall(true)}
+            disabled={!isPeerOnline}
+            title={isPeerOnline ? 'Start Video Call' : 'User is offline'}
+            className={`p-2.5 rounded-xl border transition cursor-pointer disabled:opacity-40 ${
+              isLight
+                ? 'bg-zinc-100 hover:bg-zinc-200 text-zinc-700 border-zinc-200'
+                : 'bg-zinc-900 hover:bg-zinc-800 text-zinc-300 border-zinc-800'
+            }`}
           >
             <Video className="w-4 h-4" />
           </button>
           <button
             title="Invite to Music Room (Phase 4)"
-            className="flex items-center gap-2 px-3.5 py-2 rounded-xl bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-400 border border-emerald-500/20 text-xs font-medium transition cursor-pointer"
+            className="flex items-center gap-2 px-3.5 py-2 rounded-xl bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-500 border border-emerald-500/20 text-xs font-medium transition cursor-pointer"
           >
             <Music className="w-4 h-4" />
             <span>Music Room</span>
@@ -148,7 +183,7 @@ export default function ChatBox({
         {messages.length === 0 ? (
           <div className="h-full flex flex-col items-center justify-center text-zinc-500 text-xs">
             <Radio className="w-6 h-6 mb-2 opacity-40" />
-            Say hello to {activePeer.full_handle}!
+            Say hello to {activePeer.username}!
           </div>
         ) : (
           messages.map((msg) => {
@@ -162,6 +197,8 @@ export default function ChatBox({
                   className={`max-w-md px-4 py-2.5 rounded-2xl text-sm leading-relaxed ${
                     isMine
                       ? 'bg-emerald-500 text-zinc-950 font-medium rounded-br-sm'
+                      : isLight
+                      ? 'bg-white text-zinc-900 border border-zinc-200 rounded-bl-sm shadow-xs'
                       : 'bg-zinc-900 text-zinc-100 border border-zinc-800 rounded-bl-sm'
                   }`}
                 >
@@ -176,14 +213,22 @@ export default function ChatBox({
 
       <form
         onSubmit={handleSendMessage}
-        className="p-4 border-t border-zinc-800 bg-zinc-900/40 flex items-center gap-3"
+        className={`p-4 border-t flex items-center gap-3 ${
+          isLight
+            ? 'bg-white border-zinc-200'
+            : 'bg-zinc-900/40 border-zinc-800'
+        }`}
       >
         <input
           type="text"
-          placeholder={`Message ${activePeer.full_handle}...`}
+          placeholder={`Message ${activePeer.username}...`}
           value={text}
           onChange={handleInputChange}
-          className="flex-1 bg-zinc-900 border border-zinc-800 rounded-xl px-4 py-3 text-sm focus:outline-none focus:border-emerald-500"
+          className={`flex-1 border rounded-xl px-4 py-3 text-sm focus:outline-none focus:border-emerald-500 ${
+            isLight
+              ? 'bg-zinc-100 border-zinc-200 text-zinc-900'
+              : 'bg-zinc-900 border-zinc-800 text-zinc-100'
+          }`}
         />
         <button
           type="submit"
