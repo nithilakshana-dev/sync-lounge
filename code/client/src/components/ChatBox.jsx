@@ -8,6 +8,7 @@ export default function ChatBox({
   socket,
   apiUrl,
   onStartCall,
+  onOpenMusicRoom,
   activeTheme = 'dark',
 }) {
   const [messages, setMessages] = useState([]);
@@ -170,8 +171,10 @@ export default function ChatBox({
             <Video className="w-4 h-4" />
           </button>
           <button
-            title="Invite to Music Room (Phase 4)"
-            className="flex items-center gap-2 px-3.5 py-2 rounded-xl bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-500 border border-emerald-500/20 text-xs font-medium transition cursor-pointer"
+            onClick={onOpenMusicRoom}
+            disabled={!isPeerOnline}
+            title={isPeerOnline ? 'Start Synchronized Music Room' : 'User is offline'}
+            className="flex items-center gap-2 px-3.5 py-2 rounded-xl bg-emerald-500/10 hover:bg-emerald-500/20 disabled:opacity-40 text-emerald-500 border border-emerald-500/20 text-xs font-medium transition cursor-pointer"
           >
             <Music className="w-4 h-4" />
             <span>Music Room</span>
