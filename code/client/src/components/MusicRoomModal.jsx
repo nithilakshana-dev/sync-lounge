@@ -57,7 +57,7 @@ export default function MusicRoomModal({
           autoplay: 0,
           controls: 1,
           rel: 0,
-          modestbranding: 1,
+          origin: window.location.origin,
         },
         events: {
           onStateChange: (event) => {
