@@ -3,29 +3,65 @@ import http from 'http';
 import { Server } from 'socket.io';
 import cors from 'cors';
 import crypto from 'crypto';
+import bcrypt from 'bcryptjs';
+import rateLimit from 'express-rate-limit';
 import dotenv from 'dotenv';
 import { createClient } from '@supabase/supabase-js';
 
 dotenv.config();
 
+const allowedOrigins = (process.env.FRONTEND_URL || 'http://localhost:5173,http://127.0.0.1:5173')
+  .split(',')
+  .map((o) => o.trim());
+
+const corsOptions = {
+  origin: (origin, callback) => {
+    if (!origin || allowedOrigins.includes('*') || allowedOrigins.includes(origin)) {
+      callback(null, true);
+    } else {
+      callback(new Error('Not allowed by CORS'));
+    }
+  },
+  methods: ['GET', 'POST', 'PATCH'],
+};
+
 const app = express();
+app.set('trust proxy', 1);
+
 const server = http.createServer(app);
 const io = new Server(server, {
-  cors: {
-    origin: '*',
-    methods: ['GET', 'POST', 'PATCH'],
-  },
+  cors: corsOptions,
 });
 
-app.use(cors());
-app.use(express.json());
+app.use(cors(corsOptions));
+app.use(express.json({ limit: '100kb' }));
+
+const authLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 25,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'Too many authentication attempts. Try again in 15 minutes.' },
+});
 
 const supabaseUrl = process.env.SUPABASE_URL;
 const supabaseKey = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_ANON_KEY;
 const supabase = createClient(supabaseUrl, supabaseKey);
 
-function hashPassword(password) {
+function legacySha256(password) {
   return crypto.createHash('sha256').update(password).digest('hex');
+}
+
+async function hashPassword(password) {
+  return bcrypt.hash(password, 10);
+}
+
+async function verifyPassword(password, storedHash) {
+  if (!storedHash) return false;
+  if (storedHash.startsWith('$2a$') || storedHash.startsWith('$2b$')) {
+    return bcrypt.compare(password, storedHash);
+  }
+  return legacySha256(password) === storedHash;
 }
 
 function generateTagCode() {
@@ -35,9 +71,14 @@ function generateTagCode() {
 // Track online users: Map<userId, socketId>
 const onlineUsers = new Map();
 
+// Health check for Render
+app.get('/health', (_req, res) => {
+  res.json({ status: 'ok', onlineUsers: onlineUsers.size });
+});
+
 // --- AUTH & USER ROUTES ---
 
-app.post('/api/auth/register', async (req, res) => {
+app.post('/api/auth/register', authLimiter, async (req, res) => {
   try {
     const { username, password } = req.body;
     const cleanName = (username || '').trim();
@@ -60,6 +101,8 @@ app.post('/api/auth/register', async (req, res) => {
     }
 
     const tagCode = generateTagCode();
+    const passwordHash = await hashPassword(password);
+
     const { data: created, error } = await supabase
       .from('users')
       .insert([
@@ -67,7 +110,7 @@ app.post('/api/auth/register', async (req, res) => {
           username: cleanName,
           tag_code: tagCode,
           full_handle: `${cleanName}#${tagCode}`,
-          password_hash: hashPassword(password),
+          password_hash: passwordHash,
           is_guest: false,
           theme: 'dark',
         },
@@ -82,7 +125,7 @@ app.post('/api/auth/register', async (req, res) => {
   }
 });
 
-app.post('/api/auth/login', async (req, res) => {
+app.post('/api/auth/login', authLimiter, async (req, res) => {
   try {
     const { username, password } = req.body;
     const cleanName = (username || '').trim();
@@ -98,8 +141,15 @@ app.post('/api/auth/login', async (req, res) => {
       return res.status(401).json({ error: 'Invalid username or password.' });
     }
 
-    if (user.password_hash !== hashPassword(password || '')) {
+    const isValid = await verifyPassword(password || '', user.password_hash);
+    if (!isValid) {
       return res.status(401).json({ error: 'Invalid username or password.' });
+    }
+
+    // Seamlessly upgrade legacy SHA-256 hashes to bcrypt on login
+    if (!user.password_hash.startsWith('$2')) {
+      const upgradedHash = await hashPassword(password);
+      await supabase.from('users').update({ password_hash: upgradedHash }).eq('id', user.id);
     }
 
     const { password_hash, ...safeUser } = user;
@@ -109,7 +159,7 @@ app.post('/api/auth/login', async (req, res) => {
   }
 });
 
-app.post('/api/auth/guest', async (req, res) => {
+app.post('/api/auth/guest', authLimiter, async (req, res) => {
   try {
     const tagCode = generateTagCode();
     const guestName = `Guest_${tagCode}`;
@@ -189,7 +239,7 @@ app.patch('/api/users/:id/profile', async (req, res) => {
       .update({
         username: cleanName,
         full_handle: `${cleanName}#${current.tag_code}`,
-        bio: (bio || '').trim(),
+        bio: (bio || '').trim().slice(0, 140),
         theme: theme || 'dark',
       })
       .eq('id', id)
@@ -221,15 +271,17 @@ app.patch('/api/users/:id/password', async (req, res) => {
     if (fetchErr) throw fetchErr;
 
     if (!user.is_guest && user.password_hash) {
-      if (user.password_hash !== hashPassword(currentPassword || '')) {
+      const validCurrent = await verifyPassword(currentPassword || '', user.password_hash);
+      if (!validCurrent) {
         return res.status(401).json({ error: 'Current password is incorrect.' });
       }
     }
 
+    const newHash = await hashPassword(newPassword);
     const { error } = await supabase
       .from('users')
       .update({
-        password_hash: hashPassword(newPassword),
+        password_hash: newHash,
         is_guest: false,
       })
       .eq('id', id);
@@ -315,9 +367,12 @@ io.on('connection', (socket) => {
   // 1-on-1 Direct Messages
   socket.on('dm:send', async ({ senderId, receiverId, content }) => {
     try {
+      const cleanContent = (content || '').trim();
+      if (!cleanContent || cleanContent.length > 1000) return;
+
       const { data: savedMsg, error } = await supabase
         .from('messages')
-        .insert([{ sender_id: senderId, receiver_id: receiverId, content }])
+        .insert([{ sender_id: senderId, receiver_id: receiverId, content: cleanContent }])
         .select('*')
         .single();
 
@@ -338,7 +393,7 @@ io.on('connection', (socket) => {
         if (senderProfile) {
           io.to(receiverSocketId).emit('dm:incoming_contact', {
             sender: senderProfile,
-            lastMessage: content,
+            lastMessage: cleanContent,
           });
         }
       }
@@ -385,7 +440,7 @@ io.on('connection', (socket) => {
     }
   });
 
-  // Phase 4: Synchronized Music Room Signaling & Playback Sync
+  // Synchronized Music Room Signaling & Playback Sync
   socket.on('music:invite', ({ host, receiverId, roomId }) => {
     const receiverSocketId = onlineUsers.get(receiverId);
     if (!receiverSocketId) {
@@ -406,7 +461,7 @@ io.on('connection', (socket) => {
 
   socket.on('music:control', ({ roomId, action, currentTime, trackIndex }) => {
     socket.to(roomId).emit('music:control_sync', {
-      action, // 'play' | 'pause' | 'seek' | 'change_track'
+      action,
       currentTime,
       trackIndex,
     });
@@ -427,5 +482,5 @@ io.on('connection', (socket) => {
 
 const PORT = process.env.PORT || 5000;
 server.listen(PORT, () => {
-  console.log(`Sync Lounge server running on http://localhost:${PORT}`);
+  console.log(`Sync Lounge server running on port ${PORT}`);
 });
