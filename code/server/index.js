@@ -12,7 +12,8 @@ dotenv.config();
 
 const allowedOrigins = (process.env.FRONTEND_URL || 'http://localhost:5173,http://127.0.0.1:5173')
   .split(',')
-  .map((o) => o.trim());
+  .map((o) => o.trim().replace(/\/+$/, ''))
+  .filter(Boolean);
 
 const corsOptions = {
   origin: (origin, callback) => {
@@ -73,7 +74,7 @@ const onlineUsers = new Map();
 
 // Health check for Render
 app.get('/health', (_req, res) => {
-  res.json({ status: 'ok', onlineUsers: onlineUsers.size });
+  res.json({ status: 'ok' });
 });
 
 // --- AUTH & USER ROUTES ---
