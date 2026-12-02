@@ -12,8 +12,12 @@ import { createClient } from '@supabase/supabase-js';
 
 dotenv.config();
 
-const allowedOrigins = (process.env.FRONTEND_URL || 'http://localhost:5173,http://127.0.0.1:5173')
-  .split(',')
+const allowedOrigins = [
+  'https://sync-lounge.vercel.app',
+  'http://localhost:5173',
+  'http://127.0.0.1:5173',
+  ...(process.env.FRONTEND_URL || '').split(','),
+]
   .map((o) => o.trim().replace(/\/+$/, ''))
   .filter(Boolean);
 
@@ -58,6 +62,64 @@ app.use('/peerjs', ExpressPeerServer(server, {
   },
 }));
 app.use(express.json({ limit: '100kb' }));
+
+const FALLBACK_ICE_SERVERS = [
+  { urls: 'stun:stun.l.google.com:19302' },
+  { urls: 'stun:stun1.l.google.com:19302' },
+];
+const OPENRELAY_CREDENTIALS_URL =
+  'https://openrelay.metered.ca/api/v1/turn/credentials?apiKey=openrelayproject';
+
+async function fetchIceServers(url) {
+  const response = await fetch(url, {
+    signal: AbortSignal.timeout(4000),
+  });
+  if (!response.ok) {
+    throw new Error(`TURN provider responded with HTTP ${response.status}`);
+  }
+
+  const payload = await response.json();
+  const iceServers = Array.isArray(payload) ? payload : payload?.iceServers;
+  const validIceServers =
+    Array.isArray(iceServers) &&
+    iceServers.length > 0 &&
+    iceServers.every(
+      (server) =>
+        server &&
+        (typeof server.urls === 'string' ||
+          (Array.isArray(server.urls) &&
+            server.urls.length > 0 &&
+            server.urls.every((url) => typeof url === 'string')))
+    );
+  if (!validIceServers) {
+    throw new Error('TURN provider returned an invalid ICE server list');
+  }
+  return iceServers;
+}
+
+app.get('/api/turn-credentials', async (_req, res) => {
+  const meteredDomain = process.env.METERED_DOMAIN?.trim();
+  const meteredApiKey = process.env.METERED_API_KEY?.trim();
+  const credentialUrls = [];
+
+  if (meteredDomain && meteredApiKey) {
+    credentialUrls.push(
+      `https://${meteredDomain}/api/v1/turn/credentials?apiKey=${encodeURIComponent(meteredApiKey)}`
+    );
+  }
+  credentialUrls.push(OPENRELAY_CREDENTIALS_URL);
+
+  for (const url of credentialUrls) {
+    try {
+      const iceServers = await fetchIceServers(url);
+      return res.status(200).json({ iceServers });
+    } catch (error) {
+      console.warn('TURN credentials provider failed:', error.message);
+    }
+  }
+
+  return res.status(200).json({ iceServers: FALLBACK_ICE_SERVERS });
+});
 
 const authLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,

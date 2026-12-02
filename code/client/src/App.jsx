@@ -21,30 +21,10 @@ const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:5000';
 const normalizeUserId = (id) => String(id).toLowerCase();
 const socket = io(API_URL, { autoConnect: false });
 const signalingUrl = new URL(API_URL, window.location.origin);
-const turnUrls = (import.meta.env.VITE_TURN_URL || '')
-  .split(',')
-  .map((url) => url.trim())
-  .filter((url) => /^turns?:[^,\s]+$/i.test(url));
-const turnUsername = import.meta.env.VITE_TURN_USERNAME;
-const turnCredential = import.meta.env.VITE_TURN_CREDENTIAL;
-if ((import.meta.env.VITE_TURN_URL || turnUsername || turnCredential) &&
-    !(turnUrls.length && turnUsername && turnCredential)) {
-  console.warn('Set TURN URLs, username, and credential together to enable the configured relay.');
-}
-const relayServers = [
-  ...(turnUrls.length && turnUsername && turnCredential
-    ? [{ urls: turnUrls, username: turnUsername, credential: turnCredential }]
-    : []),
-  {
-    urls: [
-      'turn:openrelay.metered.ca:80?transport=udp',
-      'turn:openrelay.metered.ca:80?transport=tcp',
-      'turn:openrelay.metered.ca:443?transport=tcp',
-      'turns:openrelay.metered.ca:443?transport=tcp',
-    ],
-    username: 'openrelayproject',
-    credential: 'openrelayproject',
-  },
+const FALLBACK_ICE_SERVERS = [
+  { urls: 'stun:stun.l.google.com:19302' },
+  { urls: 'stun:stun1.l.google.com:19302' },
+  { urls: 'stun:stun2.l.google.com:19302' },
 ];
 const PEER_CONFIG = {
   host: signalingUrl.hostname,
@@ -52,17 +32,42 @@ const PEER_CONFIG = {
   path: '/peerjs',
   secure: signalingUrl.protocol === 'https:',
   config: {
-    iceServers: [
-      { urls: 'stun:stun.l.google.com:19302' },
-      { urls: 'stun:stun1.l.google.com:19302' },
-      { urls: 'stun:stun2.l.google.com:19302' },
-      { urls: 'stun:global.stun.twilio.com:3478' },
-      ...relayServers,
-    ],
+    iceServers: FALLBACK_ICE_SERVERS,
     iceCandidatePoolSize: 10,
   },
 };
 const MEDIA_RETRY_MS = 5000;
+
+const getIceServers = async () => {
+  try {
+    const response = await fetch(`${API_URL}/api/turn-credentials`, {
+      signal: AbortSignal.timeout(4000),
+    });
+    if (!response.ok) {
+      throw new Error(`TURN credentials endpoint responded with HTTP ${response.status}`);
+    }
+
+    const { iceServers } = await response.json();
+    const validIceServers =
+      Array.isArray(iceServers) &&
+      iceServers.length > 0 &&
+      iceServers.every(
+        (server) =>
+          server &&
+          (typeof server.urls === 'string' ||
+            (Array.isArray(server.urls) &&
+              server.urls.length > 0 &&
+              server.urls.every((url) => typeof url === 'string')))
+      );
+    if (!validIceServers) {
+      throw new Error('TURN credentials endpoint returned an invalid ICE server list');
+    }
+    return iceServers;
+  } catch (error) {
+    console.warn('Using STUN fallback after TURN credential lookup failed:', error);
+    return FALLBACK_ICE_SERVERS;
+  }
+};
 
 const getCallStream = async (video) => {
   const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video });
@@ -177,6 +182,7 @@ export default function App() {
   const [copiedId, setCopiedId] = useState(false);
 
   const peerInstanceRef = useRef(null);
+  const peerInitializationRef = useRef(null);
   const activeMediaCallRef = useRef(null);
   const localStreamRef = useRef(null);
   const callRef = useRef(null);
@@ -196,6 +202,9 @@ export default function App() {
   const [incomingMusicInvite, setIncomingMusicInvite] = useState(null);
 
   const ensurePeerReady = async () => {
+    if (!peerInstanceRef.current && peerInitializationRef.current) {
+      await peerInitializationRef.current;
+    }
     const peer = peerInstanceRef.current;
     if (!peer || peer.destroyed) throw new Error('Call service is not initialized.');
     if (peer.disconnected) peer.reconnect();
@@ -319,6 +328,9 @@ export default function App() {
       if (!peer?.open || !stream) return;
 
       closeMediaCall();
+      stream.getTracks().forEach((track) => {
+        track.enabled = true;
+      });
       const mediaCall = peer.call(call.remotePeerId, stream, {
         metadata: { callId: call.id, attempt },
       });
@@ -361,11 +373,14 @@ export default function App() {
       const normalizedId = normalizeUserId(userId);
       setOnlineUserIds((prev) => prev.filter((id) => id !== normalizedId));
     };
-    const peer = new Peer(undefined, PEER_CONFIG);
-    peerInstanceRef.current = peer;
+    let peer = null;
+    let cancelled = false;
     const registerPeer = () => {
       if (socket.connected) {
-        socket.emit('user:online', { id: userId, peerId: peer.open ? peer.id : null });
+        socket.emit('user:online', {
+          id: userId,
+          peerId: peer?.open ? peer.id : null,
+        });
       }
     };
     const handleConnect = () => {
@@ -375,6 +390,44 @@ export default function App() {
     const handleDisconnect = () => {
       if (callRef.current) cleanupCall(false);
     };
+    const initializePeer = async () => {
+      const iceServers = await getIceServers();
+      if (cancelled) return null;
+
+      peer = new Peer(undefined, {
+        ...PEER_CONFIG,
+        config: {
+          ...PEER_CONFIG.config,
+          iceServers,
+        },
+      });
+      peerInstanceRef.current = peer;
+      peer.on('open', registerPeer);
+      peer.on('disconnected', registerPeer);
+      peer.on('error', (error) => console.warn('Call signaling:', error));
+      peer.on('call', (incomingCall) => {
+        const call = callRef.current;
+        const stream = localStreamRef.current;
+        const { callId, attempt } = incomingCall.metadata || {};
+        if (!call?.readyToAnswer || !stream || call.id !== callId ||
+            call.remotePeerId !== incomingCall.peer || ![1, 2].includes(attempt) ||
+            attempt <= (call.attempt || 0)) {
+          incomingCall.close();
+          return;
+        }
+
+        call.attempt = attempt;
+        closeMediaCall();
+        const attachIceMonitor = watchMediaCall(call, incomingCall);
+        stream.getTracks().forEach((track) => {
+          track.enabled = true;
+        });
+        incomingCall.answer(stream);
+        attachIceMonitor();
+        setPeerConnection(incomingCall.peerConnection);
+      });
+      return peer;
+    };
 
     socket.on('online-users', handleOnlineUsers);
     socket.on('presence:update', handleOnlineUsers);
@@ -383,30 +436,6 @@ export default function App() {
     socket.on('connect', handleConnect);
 
     socket.on('disconnect', handleDisconnect);
-    peer.on('open', () => {
-      registerPeer();
-    });
-    peer.on('disconnected', registerPeer);
-    peer.on('error', (error) => console.warn('Call signaling:', error));
-
-    peer.on('call', (incomingCall) => {
-      const call = callRef.current;
-      const stream = localStreamRef.current;
-      const { callId, attempt } = incomingCall.metadata || {};
-      if (!call?.readyToAnswer || !stream || call.id !== callId ||
-          call.remotePeerId !== incomingCall.peer || ![1, 2].includes(attempt) ||
-          attempt <= (call.attempt || 0)) {
-        incomingCall.close();
-        return;
-      }
-
-      call.attempt = attempt;
-      closeMediaCall();
-      const attachIceMonitor = watchMediaCall(call, incomingCall);
-      incomingCall.answer(stream);
-      attachIceMonitor();
-      setPeerConnection(incomingCall.peerConnection);
-    });
 
     socket.on('dm:incoming_contact', ({ sender, lastMessage }) => {
       setContacts((prev) => {
@@ -480,9 +509,17 @@ export default function App() {
       setIncomingMusicInvite({ host, roomId });
     });
 
+    const peerInitialization = initializePeer();
+    peerInitializationRef.current = peerInitialization;
+    peerInitialization.catch((error) => {
+      if (!cancelled) {
+        console.error('Could not initialize the call service:', error);
+      }
+    });
     socket.connect();
 
     return () => {
+      cancelled = true;
       socket.off('online-users', handleOnlineUsers);
       socket.off('presence:update', handleOnlineUsers);
       socket.off('user-online', handleUserOnline);
@@ -498,9 +535,13 @@ export default function App() {
       socket.off('call:unavailable');
       socket.off('music:invited');
       cleanupCall(false);
-      peerInstanceRef.current = null;
-      peer.destroy();
-      setPeerOpen(false);
+      if (peerInitializationRef.current === peerInitialization) {
+        peerInitializationRef.current = null;
+      }
+      if (peerInstanceRef.current === peer) {
+        peerInstanceRef.current = null;
+      }
+      peer?.destroy();
       socket.disconnect();
     };
   }, [userId]);
