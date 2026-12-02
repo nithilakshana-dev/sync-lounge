@@ -1,5 +1,5 @@
 # sync-lounge
-Real-time 1-on-1 chat, WebRTC voice/video calling, and permission-gated synchronized music lounge PWA built with React, Socket.io, PeerJS, and Supabase.
+Real-time 1-on-1 chat with presence, typing, replies, and reactions; WebRTC voice/video calling; and a permission-gated synchronized music lounge with a shared queue.
 
 ## Deployment configuration
 
@@ -13,7 +13,7 @@ Set these environment variables for the backend service:
 - `SUPABASE_SERVICE_ROLE_KEY` (optional): only when the backend is intentionally configured to use the service-role key instead of the anon key.
 - `METERED_DOMAIN` and `METERED_API_KEY` (optional): configure the Metered TURN credential provider. Keep both values on Render; the backend fetches short-lived ICE credentials. If unavailable, it tries the OpenRelay endpoint and then falls back to Google STUN.
 
-Render supplies `PORT` automatically. The server listens on `process.env.PORT` and exposes `GET /health`. It serves both Socket.IO and the PeerJS broker on the same host. Allow WebSocket upgrades on `/socket.io/` and `/peerjs/peerjs`, and deploy the updated backend and frontend together. The call registry and PeerJS broker keep state in memory, so run them on a single backend instance.
+Render supplies `PORT` automatically. The server listens on `process.env.PORT` and exposes `GET /health`. It serves both Socket.IO and the PeerJS broker on the same host. Allow WebSocket upgrades on `/socket.io/` and `/peerjs/peerjs`, and deploy the updated backend and frontend together. The call registry, music room queue/playback snapshots, and PeerJS broker keep state in memory, so run them on a single backend instance. Music playback snapshots survive client refreshes and socket reconnects while that backend instance remains running.
 
 ### Vercel (`code/client`)
 
@@ -27,4 +27,4 @@ The Vercel rewrite configuration serves the SPA entry point for client-side rout
 
 ## Verification
 
-From the repository root, run `npm --prefix code/client test` and `npm --prefix code/server test` for the UI and API smoke tests. Run `npm --prefix code/client run build` to verify the production frontend bundle.
+From the repository root, run `npm --prefix code/client test` and `npm --prefix code/server test` for the UI, API, and Socket.IO integration tests. Run `npm --prefix code/client run build` to verify the production frontend bundle.

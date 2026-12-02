@@ -189,6 +189,14 @@ function isValidId(value) {
 
 // Track every active socket for each normalized user ID.
 const onlineUsers = new Map();
+const musicRooms = new Map();
+const DEFAULT_MUSIC_TRACK = {
+  id: 'default-1',
+  videoId: 'jfKfPfyJRdk',
+  title: 'lofi hip hop radio - beats to relax/study to',
+  addedBy: 'Sync Lounge',
+};
+const MESSAGE_REACTIONS = new Set(['👍', '❤️', '😂', '🔥']);
 
 function getOnlineUserIds() {
   return Array.from(onlineUsers.keys());
@@ -201,8 +209,47 @@ function broadcastOnlineUsers() {
 }
 
 function getUserSocketId(userId) {
-  const socketIds = onlineUsers.get(String(userId).toLowerCase());
+  const socketIds = getUserSocketIds(userId);
   return socketIds?.values().next().value;
+}
+
+function getUserSocketIds(userId) {
+  return onlineUsers.get(String(userId).toLowerCase());
+}
+
+function getMusicRoom(roomId, hostUserId) {
+  let room = musicRooms.get(roomId);
+  if (!room) {
+    room = {
+      hostUserId: hostUserId ? String(hostUserId).toLowerCase() : null,
+      queue: [{ ...DEFAULT_MUSIC_TRACK }],
+      currentIndex: 0,
+      isPlaying: false,
+      currentTime: 0,
+      updatedAt: Date.now(),
+    };
+    musicRooms.set(roomId, room);
+  } else if (!room.hostUserId && hostUserId) {
+    room.hostUserId = String(hostUserId).toLowerCase();
+  }
+  return room;
+}
+
+function getMusicRoomSnapshot(room) {
+  const currentTime = room.isPlaying
+    ? room.currentTime + (Date.now() - room.updatedAt) / 1000
+    : room.currentTime;
+  return {
+    hostUserId: room.hostUserId,
+    queue: room.queue.map((track) => ({ ...track })),
+    currentIndex: room.currentIndex,
+    isPlaying: room.isPlaying,
+    currentTime,
+  };
+}
+
+function broadcastMusicRoomState(roomId, room) {
+  io.to(roomId).emit('music:state', getMusicRoomSnapshot(room));
 }
 
 function finishCall(call, socket, event) {
@@ -577,10 +624,26 @@ io.on('connection', (socket) => {
   // 1-on-1 Direct Messages
   socket.on('dm:send', async (payload = {}, acknowledge) => {
     const acknowledgeRequest = typeof acknowledge === 'function' ? acknowledge : () => {};
-    const { senderId, receiverId, content } = payload || {};
+    const { senderId, receiverId, content, replyTo } = payload || {};
+    const validReply =
+      replyTo === undefined || replyTo === null
+        ? null
+        : replyTo &&
+            isValidId(replyTo.id) &&
+            (String(replyTo.sender_id) === String(senderId) ||
+              String(replyTo.sender_id) === String(receiverId)) &&
+            typeof replyTo.content === 'string' &&
+            replyTo.content.length <= 1000
+          ? {
+              id: replyTo.id,
+              sender_id: replyTo.sender_id,
+              content: replyTo.content,
+            }
+          : false;
     if (!socket.userId || String(senderId).toLowerCase() !== socket.userId ||
         !isValidId(receiverId) || String(receiverId).toLowerCase() === socket.userId ||
-        typeof content !== 'string' || !content.trim() || content.length > 1000) {
+        typeof content !== 'string' || !content.trim() || content.length > 1000 ||
+        validReply === false) {
       acknowledgeRequest({ error: 'Invalid message request.' });
       return;
     }
@@ -596,26 +659,31 @@ io.on('connection', (socket) => {
 
       if (error) throw error;
 
-      socket.emit('dm:receive', savedMsg);
-
-      const receiverSocketId = getUserSocketId(receiverId);
-      if (receiverSocketId) {
-        io.to(receiverSocketId).emit('dm:receive', savedMsg);
-
-        const { data: senderProfile } = await supabase
-          .from('users')
-          .select('id, username, tag_code, full_handle, bio')
-          .eq('id', senderId)
-          .single();
-
-        if (senderProfile) {
-          io.to(receiverSocketId).emit('dm:incoming_contact', {
-            sender: senderProfile,
-            lastMessage: cleanContent,
-          });
-        }
-      }
+      const message = { ...savedMsg, replyTo: validReply || null };
+      const senderSocketIds = [...(getUserSocketIds(senderId) || [])];
+      const receiverSocketIds = [...(getUserSocketIds(receiverId) || [])];
+      io.to(senderSocketIds).emit('dm:receive', message);
+      io.to(receiverSocketIds).emit('dm:receive', message);
       acknowledgeRequest({ ok: true });
+
+      const { data: profiles, error: profileError } = await supabase
+        .from('users')
+        .select('id, username, tag_code, full_handle, bio')
+        .in('id', [senderId, receiverId]);
+      if (profileError) logServerError('message-contact-profiles', profileError);
+
+      const senderProfile = profiles?.find((profile) => String(profile.id) === String(senderId));
+      const receiverProfile = profiles?.find((profile) => String(profile.id) === String(receiverId));
+      if (senderProfile && receiverProfile) {
+        io.to(senderSocketIds).emit('dm:incoming_contact', {
+          sender: receiverProfile,
+          lastMessage: cleanContent,
+        });
+        io.to(receiverSocketIds).emit('dm:incoming_contact', {
+          sender: senderProfile,
+          lastMessage: cleanContent,
+        });
+      }
     } catch (error) {
       logServerError('message-send', error);
       acknowledgeRequest({ error: 'Message could not be sent.' });
@@ -625,10 +693,30 @@ io.on('connection', (socket) => {
   socket.on('dm:typing', ({ senderId, receiverId, isTyping } = {}) => {
     if (!socket.userId || String(senderId).toLowerCase() !== socket.userId ||
         !isValidId(receiverId) || typeof isTyping !== 'boolean') return;
-    const receiverSocketId = getUserSocketId(receiverId);
-    if (receiverSocketId) {
-      io.to(receiverSocketId).emit('dm:typing', { senderId, isTyping });
-    }
+    io.to([...(getUserSocketIds(receiverId) || [])]).emit('dm:typing', {
+      senderId,
+      isTyping,
+    });
+  });
+
+  socket.on('dm:reaction', ({ senderId, receiverId, messageId, emoji, active } = {}) => {
+    if (!socket.userId || String(senderId).toLowerCase() !== socket.userId ||
+        !isValidId(receiverId) || String(receiverId).toLowerCase() === socket.userId ||
+        !isValidId(messageId) || !MESSAGE_REACTIONS.has(emoji) ||
+        typeof active !== 'boolean') return;
+
+    const recipientSocketIds = new Set([
+      ...(getUserSocketIds(senderId) || []),
+      ...(getUserSocketIds(receiverId) || []),
+    ]);
+    io.to([...recipientSocketIds]).emit('dm:reaction', {
+      messageId,
+      emoji,
+      active,
+      userId: senderId,
+      senderId,
+      receiverId,
+    });
   });
 
   // Bind each call to the two sockets that actually own its media peers.
@@ -705,7 +793,8 @@ io.on('connection', (socket) => {
       socket.emit('music:unavailable', { reason: 'User is offline' });
       return;
     }
-    io.to(receiverSocketId).emit('music:invited', { host, roomId });
+    getMusicRoom(roomId, host.id);
+    io.to([...(getUserSocketIds(receiverId) || [])]).emit('music:invited', { host, roomId });
   });
 
   socket.on('music:join', ({ roomId, user } = {}, acknowledge) => {
@@ -717,8 +806,10 @@ io.on('connection', (socket) => {
       return;
     }
     try {
+      const room = getMusicRoom(roomId, user.id);
       socket.join(roomId);
       socket.to(roomId).emit('music:peer_joined', { user: { id: user.id, username: user.username } });
+      socket.emit('music:state', getMusicRoomSnapshot(room));
       acknowledgeRequest({ ok: true });
     } catch (error) {
       logServerError('music-join', error);
@@ -726,11 +817,57 @@ io.on('connection', (socket) => {
     }
   });
 
-  socket.on('music:queue_add', ({ roomId, track } = {}) => {
+  socket.on('music:queue_add', ({ roomId, track } = {}, acknowledge) => {
+    const acknowledgeRequest = typeof acknowledge === 'function' ? acknowledge : () => {};
     if (!socket.rooms.has(roomId) || !track || typeof track.id !== 'string' ||
+        !/^[a-zA-Z0-9_-]{1,128}$/.test(track.id) ||
         typeof track.videoId !== 'string' || !/^[a-zA-Z0-9_-]{11}$/.test(track.videoId) ||
-        typeof track.title !== 'string' || track.title.length > 160) return;
+        typeof track.title !== 'string' || !track.title.trim() || track.title.length > 160 ||
+        typeof track.addedBy !== 'string' || track.addedBy.length > 32) {
+      acknowledgeRequest({ error: 'Invalid track request.' });
+      return;
+    }
+    const room = musicRooms.get(roomId);
+    if (!room) {
+      acknowledgeRequest({ error: 'Music room is no longer available.' });
+      return;
+    }
+    if (room.queue.length >= 100 || room.queue.some((item) => item.id === track.id)) {
+      acknowledgeRequest({ error: 'The shared queue is full or already contains this track.' });
+      return;
+    }
+    room.queue.push({
+      id: track.id,
+      videoId: track.videoId,
+      title: track.title.trim(),
+      addedBy: track.addedBy,
+    });
     io.to(roomId).emit('music:queue_added', { track });
+    broadcastMusicRoomState(roomId, room);
+    acknowledgeRequest({ ok: true });
+  });
+
+  socket.on('music:queue_remove', ({ roomId, trackId } = {}) => {
+    if (!socket.rooms.has(roomId) || typeof trackId !== 'string' ||
+        !/^[a-zA-Z0-9_-]{1,128}$/.test(trackId)) return;
+    const room = musicRooms.get(roomId);
+    if (!room || room.hostUserId !== socket.userId || trackId === DEFAULT_MUSIC_TRACK.id) return;
+    const removedIndex = room.queue.findIndex((track) => track.id === trackId);
+    if (removedIndex < 0) return;
+
+    room.queue.splice(removedIndex, 1);
+    if (room.queue.length === 0) {
+      room.currentIndex = 0;
+      room.currentTime = 0;
+      room.isPlaying = false;
+    } else if (removedIndex < room.currentIndex) {
+      room.currentIndex -= 1;
+    } else if (removedIndex === room.currentIndex) {
+      room.currentIndex = Math.min(room.currentIndex, room.queue.length - 1);
+      room.currentTime = 0;
+    }
+    room.updatedAt = Date.now();
+    broadcastMusicRoomState(roomId, room);
   });
 
   socket.on('music:control', ({ roomId, action, currentTime, trackIndex } = {}) => {
@@ -738,11 +875,24 @@ io.on('connection', (socket) => {
         !['play', 'pause', 'change_track'].includes(action) ||
         (currentTime !== undefined && (!Number.isFinite(currentTime) || currentTime < 0)) ||
         (trackIndex !== undefined && (!Number.isInteger(trackIndex) || trackIndex < 0))) return;
+    const room = musicRooms.get(roomId);
+    if (!room) return;
+    if (action === 'change_track') {
+      if (room.hostUserId !== socket.userId || trackIndex >= room.queue.length) return;
+      room.currentIndex = trackIndex;
+      room.currentTime = 0;
+      room.isPlaying = true;
+    } else {
+      room.currentTime = currentTime ?? room.currentTime;
+      room.isPlaying = action === 'play';
+    }
+    room.updatedAt = Date.now();
     socket.to(roomId).emit('music:control_sync', {
       action,
-      currentTime,
-      trackIndex,
+      currentTime: room.currentTime,
+      trackIndex: room.currentIndex,
     });
+    broadcastMusicRoomState(roomId, room);
   });
 
   socket.on('music:leave', ({ roomId } = {}) => {

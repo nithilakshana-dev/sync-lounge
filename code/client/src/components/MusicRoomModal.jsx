@@ -10,6 +10,13 @@ import {
 } from 'lucide-react';
 import { getErrorMessage, logClientError } from '../lib/api';
 
+const DEFAULT_TRACK = {
+  id: 'default-1',
+  videoId: 'jfKfPfyJRdk',
+  title: 'lofi hip hop radio - beats to relax/study to',
+  addedBy: 'Sync Lounge',
+};
+
 function extractYouTubeId(url) {
   const regex =
     /(?:youtube\.com\/(?:watch\?v=|embed\/|shorts\/)|youtu\.be\/)([a-zA-Z0-9_-]{11})/;
@@ -31,46 +38,98 @@ export default function MusicRoomModal({
   const [error, setError] = useState('');
   const [joinError, setJoinError] = useState('');
   const [joining, setJoining] = useState(false);
+  const [joined, setJoined] = useState(false);
   const retryJoinRef = useRef(null);
 
-  const [queue, setQueue] = useState([
-    {
-      id: 'default-1',
-      videoId: 'jfKfPfyJRdk',
-      title: 'lofi hip hop radio - beats to relax/study to',
-      addedBy: 'Sync Lounge',
-    },
-  ]);
+  const [queue, setQueue] = useState([DEFAULT_TRACK]);
   const [currentIndex, setCurrentIndex] = useState(0);
   const [isPlaying, setIsPlaying] = useState(false);
+  const [hostUserId, setHostUserId] = useState(null);
 
   const playerRef = useRef(null);
-  const isRemoteActionRef = useRef(false);
+  const playerReadyRef = useRef(false);
+  const remoteActionUntilRef = useRef(0);
+  const playerTrackIdRef = useRef(null);
+  const pendingPlaybackRef = useRef(null);
   const currentTrack = queue[currentIndex] || null;
+  const isHost = String(currentUser.id).toLowerCase() === hostUserId;
+  const livePropsRef = useRef({ currentUser, peerUser, socket, onLeave });
 
   useEffect(() => {
+    livePropsRef.current = { currentUser, peerUser, socket, onLeave };
+  }, [currentUser, peerUser, socket, onLeave]);
+
+  useEffect(() => {
+    let disposed = false;
+    const activeSocket = livePropsRef.current.socket;
+    const applyRoomStateToPlayer = (state) => {
+      const player = playerRef.current;
+      const track = state.queue?.[state.currentIndex];
+      if (!playerReadyRef.current || !player) {
+        pendingPlaybackRef.current = state;
+        return;
+      }
+
+      pendingPlaybackRef.current = null;
+      if (!track) {
+        remoteActionUntilRef.current = Date.now() + 2500;
+        player.pauseVideo();
+        playerTrackIdRef.current = null;
+        setIsPlaying(false);
+        return;
+      }
+
+      remoteActionUntilRef.current = Date.now() + 2500;
+      const targetTime = Math.max(0, Number(state.currentTime) || 0);
+      const trackChanged = playerTrackIdRef.current !== track.id;
+      if (trackChanged) {
+        playerTrackIdRef.current = track.id;
+        const video = { videoId: track.videoId, startSeconds: targetTime };
+        if (state.isPlaying) player.loadVideoById(video);
+        else player.cueVideoById(video);
+      } else {
+        const playerState = player.getPlayerState?.();
+        const currentTime = player.getCurrentTime?.() || 0;
+        if (Math.abs(currentTime - targetTime) > 2) {
+          player.seekTo(targetTime, true);
+        }
+        if (state.isPlaying && playerState !== window.YT.PlayerState.PLAYING) {
+          player.playVideo();
+        } else if (!state.isPlaying && playerState === window.YT.PlayerState.PLAYING) {
+          player.pauseVideo();
+        }
+      }
+      setIsPlaying(Boolean(state.isPlaying));
+    };
+
     const joinRoom = () => {
+      if (disposed) return;
       setJoining(true);
+      setJoined(false);
       setJoinError('');
       const fail = (failure) => {
+        if (disposed) return;
         logClientError('music-join', failure);
         setJoinError(getErrorMessage(failure, 'music'));
+        setJoined(false);
         setJoining(false);
       };
 
-      if (!socket.connected) {
+      if (!activeSocket.connected) {
         fail(new Error('Realtime connection unavailable'));
         return;
       }
 
-      socket.timeout(12000).emit(
+      activeSocket.timeout(12000).emit(
         'music:join',
-        { roomId, user: currentUser },
+        { roomId, user: livePropsRef.current.currentUser },
         (timeoutError, response) => {
+          if (disposed) return;
           if (timeoutError || response?.error) {
             fail(timeoutError || new Error('Music room join rejected'));
             return;
           }
+          setJoined(true);
           setJoining(false);
         }
       );
@@ -78,11 +137,11 @@ export default function MusicRoomModal({
     retryJoinRef.current = joinRoom;
 
     const initPlayer = () => {
-      if (playerRef.current) return;
+      if (disposed || playerRef.current) return;
       playerRef.current = new window.YT.Player('yt-sync-player', {
         height: '100%',
         width: '100%',
-        videoId: queue[0].videoId,
+        videoId: DEFAULT_TRACK.videoId,
         playerVars: {
           autoplay: 0,
           controls: 1,
@@ -90,24 +149,27 @@ export default function MusicRoomModal({
           origin: window.location.origin,
         },
         events: {
-          onStateChange: (event) => {
-            if (isRemoteActionRef.current) {
-              isRemoteActionRef.current = false;
-              return;
+          onReady: () => {
+            playerReadyRef.current = true;
+            if (pendingPlaybackRef.current) {
+              applyRoomStateToPlayer(pendingPlaybackRef.current);
             }
+          },
+          onStateChange: (event) => {
+            if (Date.now() < remoteActionUntilRef.current) return;
             const player = event.target;
             const time = player.getCurrentTime ? player.getCurrentTime() : 0;
 
             if (event.data === window.YT.PlayerState.PLAYING) {
               setIsPlaying(true);
-              socket.emit('music:control', {
+              activeSocket.emit('music:control', {
                 roomId,
                 action: 'play',
                 currentTime: time,
               });
             } else if (event.data === window.YT.PlayerState.PAUSED) {
               setIsPlaying(false);
-              socket.emit('music:control', {
+              activeSocket.emit('music:control', {
                 roomId,
                 action: 'pause',
                 currentTime: time,
@@ -116,6 +178,35 @@ export default function MusicRoomModal({
           },
         },
       });
+    };
+
+    const handleRoomState = (state) => {
+      if (!Array.isArray(state?.queue) || state.queue.length > 100) return;
+      const safeIndex = Math.max(
+        0,
+        Math.min(Number.isInteger(state.currentIndex) ? state.currentIndex : 0, state.queue.length - 1)
+      );
+      setQueue(state.queue);
+      setCurrentIndex(safeIndex);
+      setHostUserId(
+        typeof state.hostUserId === 'string' ? state.hostUserId.toLowerCase() : null
+      );
+      setIsPlaying(Boolean(state.isPlaying));
+      applyRoomStateToPlayer({ ...state, currentIndex: safeIndex });
+    };
+
+    const handleQueueAdded = ({ track }) => {
+      if (!track?.id) return;
+      setQueue((previous) =>
+        previous.some((item) => item.id === track.id) ? previous : [...previous, track]
+      );
+    };
+
+    const handleConnected = () => joinRoom();
+    const handleDisconnected = () => setJoined(false);
+    const handlePeerLeft = () => {
+      alert(`${livePropsRef.current.peerUser?.username || 'Your friend'} left the Music Room.`);
+      livePropsRef.current.onLeave();
     };
 
     if (window.YT && window.YT.Player) {
@@ -127,69 +218,38 @@ export default function MusicRoomModal({
       window.onYouTubeIframeAPIReady = initPlayer;
     }
 
-    socket.on('music:queue_added', ({ track }) => {
-      setQueue((prev) =>
-        prev.some((t) => t.id === track.id) ? prev : [...prev, track]
-      );
-    });
-
-    socket.on('music:control_sync', ({ action, currentTime, trackIndex }) => {
-      const player = playerRef.current;
-      isRemoteActionRef.current = true;
-
-      if (action === 'change_track' && typeof trackIndex === 'number') {
-        setCurrentIndex(trackIndex);
-        return;
-      }
-
-      if (!player || !player.seekTo) return;
-
-      if (typeof currentTime === 'number') {
-        const drift = Math.abs((player.getCurrentTime() || 0) - currentTime);
-        if (drift > 1.5) {
-          player.seekTo(currentTime, true);
-        }
-      }
-
-      if (action === 'play') {
-        player.playVideo();
-        setIsPlaying(true);
-      } else if (action === 'pause') {
-        player.pauseVideo();
-        setIsPlaying(false);
-      }
-    });
-
-    socket.on('music:peer_left', () => {
-      alert(`${peerUser?.username || 'Your friend'} left the Music Room.`);
-      onLeave();
-    });
+    activeSocket.on('music:state', handleRoomState);
+    activeSocket.on('music:queue_added', handleQueueAdded);
+    activeSocket.on('music:peer_left', handlePeerLeft);
+    activeSocket.on('connect', handleConnected);
+    activeSocket.on('disconnect', handleDisconnected);
 
     joinRoom();
 
     return () => {
-      socket.off('music:queue_added');
-      socket.off('music:control_sync');
-      socket.off('music:peer_left');
+      disposed = true;
+      activeSocket.off('music:state', handleRoomState);
+      activeSocket.off('music:queue_added', handleQueueAdded);
+      activeSocket.off('music:peer_left', handlePeerLeft);
+      activeSocket.off('connect', handleConnected);
+      activeSocket.off('disconnect', handleDisconnected);
       if (playerRef.current?.destroy) {
         playerRef.current.destroy();
         playerRef.current = null;
       }
+      playerReadyRef.current = false;
+      playerTrackIdRef.current = null;
+      pendingPlaybackRef.current = null;
     };
   }, [roomId]);
-
-  useEffect(() => {
-    const player = playerRef.current;
-    if (player && player.loadVideoById && currentTrack) {
-      isRemoteActionRef.current = true;
-      player.loadVideoById(currentTrack.videoId);
-      setIsPlaying(true);
-    }
-  }, [currentIndex]);
 
   const handleAddTrack = (e) => {
     e.preventDefault();
     setError('');
+    if (!joined) {
+      setError('Join the music room before adding tracks.');
+      return;
+    }
     const videoId = extractYouTubeId(urlInput);
     if (!videoId) {
       setError('Paste a valid YouTube link or 11-character video ID.');
@@ -203,18 +263,40 @@ export default function MusicRoomModal({
       addedBy: currentUser.username,
     };
 
-    socket.emit('music:queue_add', { roomId, track: newTrack });
-    setUrlInput('');
-    setTitleInput('');
+    if (!socket.connected || !joined) {
+      setError(getErrorMessage(new Error('Realtime connection unavailable'), 'music'));
+      return;
+    }
+
+    socket.timeout(12000).emit(
+      'music:queue_add',
+      { roomId, track: newTrack },
+      (timeoutError, response) => {
+        if (timeoutError || response?.error) {
+          const failure = timeoutError || new Error(response.error);
+          logClientError('music-queue-add', failure);
+          setError(getErrorMessage(failure, 'music'));
+          return;
+        }
+        setUrlInput('');
+        setTitleInput('');
+        setError('');
+      }
+    );
   };
 
   const handleSelectTrack = (idx) => {
-    setCurrentIndex(idx);
+    if (!isHost || idx < 0 || idx >= queue.length) return;
     socket.emit('music:control', {
       roomId,
       action: 'change_track',
       trackIndex: idx,
     });
+  };
+
+  const handleRemoveTrack = (trackId) => {
+    if (!isHost) return;
+    socket.emit('music:queue_remove', { roomId, trackId });
   };
 
   const handlePlayPause = () => {
@@ -233,7 +315,7 @@ export default function MusicRoomModal({
   };
 
   const handleNextTrack = () => {
-    if (queue.length === 0) return;
+    if (!isHost || queue.length === 0) return;
     const nextIdx = (currentIndex + 1) % queue.length;
     handleSelectTrack(nextIdx);
   };
@@ -260,6 +342,7 @@ export default function MusicRoomModal({
             </div>
             <p className="text-xs text-zinc-400">
               Listening with <span className="text-zinc-200 font-medium">{peerUser?.username}</span>
+              <span className="ml-2 text-emerald-400">{isHost ? 'Host' : 'Listener'}</span>
             </p>
           </div>
         </div>
@@ -293,6 +376,7 @@ export default function MusicRoomModal({
               <button
                 onClick={handlePlayPause}
                 aria-label={isPlaying ? 'Pause music for everyone' : 'Play music for everyone'}
+                disabled={!joined}
                 className="p-3 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-zinc-950 transition cursor-pointer"
                 title={isPlaying ? 'Pause for Everyone' : 'Play for Everyone'}
               >
@@ -301,8 +385,9 @@ export default function MusicRoomModal({
               <button
                 onClick={handleNextTrack}
                 aria-label="Next track"
+                disabled={!joined || !isHost || queue.length === 0}
                 className="p-3 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-zinc-200 transition cursor-pointer"
-                title="Next Track"
+                title={isHost ? 'Next Track' : 'Only the host can skip tracks'}
               >
                 <SkipForward className="w-4 h-4" />
               </button>
@@ -311,9 +396,14 @@ export default function MusicRoomModal({
         </div>
 
         <div className="bg-zinc-900 border border-zinc-800 rounded-2xl p-4 flex flex-col overflow-hidden">
-          <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-400 mb-3">
-            Shared Queue ({queue.length})
-          </h3>
+          <div className="mb-3 flex items-center justify-between">
+            <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
+              Shared Queue ({queue.length})
+            </h3>
+            <span className="text-[10px] text-zinc-500">
+              {isHost ? 'Host controls enabled' : 'Host controls only'}
+            </span>
+          </div>
 
           <form onSubmit={handleAddTrack} className="space-y-2 mb-4">
             <input
@@ -333,6 +423,9 @@ export default function MusicRoomModal({
               />
               <button
                 type="submit"
+                disabled={!joined}
+                aria-busy={joining}
+                title={!joined ? 'Join the room before adding tracks' : 'Add track to shared queue'}
                 className="px-3.5 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-zinc-950 text-xs font-semibold flex items-center gap-1 transition cursor-pointer"
               >
                 <Plus className="w-3.5 h-3.5" />
@@ -362,23 +455,36 @@ export default function MusicRoomModal({
               return (
                 <div
                   key={item.id}
-                  onClick={() => handleSelectTrack(idx)}
-                  className={`p-3 rounded-xl border text-left transition cursor-pointer flex items-center justify-between ${
+                  className={`p-3 rounded-xl border transition flex items-center gap-2 ${
                     active
                       ? 'bg-emerald-500/10 border-emerald-500/40 text-emerald-300'
-                      : 'bg-zinc-950 border-zinc-800 hover:border-zinc-700 text-zinc-300'
+                      : 'bg-zinc-950 border-zinc-800 text-zinc-300'
                   }`}
                 >
-                  <div className="min-w-0 pr-2">
+                  <button
+                    type="button"
+                    onClick={() => handleSelectTrack(idx)}
+                    disabled={!joined || !isHost}
+                    aria-label={`Play ${item.title}`}
+                    className="min-w-0 flex-1 text-left disabled:cursor-default"
+                    title={isHost ? 'Play this track' : 'Only the host can skip tracks'}
+                  >
                     <p className="text-xs font-medium truncate">{item.title}</p>
                     <p className="text-[11px] text-zinc-500">
                       Added by {item.addedBy}
+                      {active ? ' · Playing' : ''}
                     </p>
-                  </div>
-                  {active && (
-                    <span className="text-[10px] font-bold uppercase text-emerald-400 shrink-0">
-                      Playing
-                    </span>
+                  </button>
+                  {joined && isHost && item.id !== DEFAULT_TRACK.id && (
+                    <button
+                      type="button"
+                      onClick={() => handleRemoveTrack(item.id)}
+                      aria-label={`Remove ${item.title} from queue`}
+                      title="Remove from queue"
+                      className="shrink-0 rounded-lg px-2 py-1 text-xs text-zinc-400 hover:bg-red-500/10 hover:text-red-400"
+                    >
+                      Remove
+                    </button>
                   )}
                 </div>
               );

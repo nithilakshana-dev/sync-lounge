@@ -512,9 +512,14 @@ export default function App() {
       const isIncoming = msg.receiver_id === userId;
       const peerId = isIncoming ? msg.sender_id : msg.receiver_id;
 
-      setContacts((prev) =>
-        prev.map((c) => (c.id === peerId ? { ...c, lastMessage: msg.content } : c))
-      );
+      setContacts((prev) => {
+        const recentPeer = prev.find((contact) => String(contact.id) === String(peerId));
+        if (!recentPeer) return prev;
+        return [
+          { ...recentPeer, lastMessage: msg.content },
+          ...prev.filter((contact) => String(contact.id) !== String(peerId)),
+        ];
+      });
 
       if (isIncoming && activePeerRef.current?.id !== msg.sender_id) {
         setUnreadCounts((prev) => ({
@@ -1305,6 +1310,12 @@ export default function App() {
         </form>
 
         <div className="flex-1 overflow-y-auto p-2 space-y-1">
+          <div className="flex items-center justify-between px-3 py-2">
+            <h2 className="text-[11px] font-semibold uppercase tracking-wider text-zinc-500">
+              Recent Conversations
+            </h2>
+            <span className="text-[10px] text-zinc-500">{contacts.length}</span>
+          </div>
           {contacts.length === 0 ? (
             searchState.status === 'notFound' ? null : (
               <div className="text-center text-zinc-500 text-xs mt-10 px-4">
@@ -1369,6 +1380,13 @@ export default function App() {
                         isOnline ? 'bg-emerald-400' : 'bg-zinc-500'
                       }`}
                     />
+                    <span
+                      className={`text-[10px] font-medium ${
+                        isOnline ? 'text-emerald-400' : 'text-zinc-500'
+                      }`}
+                    >
+                      {isOnline ? 'Online' : 'Offline'}
+                    </span>
                   </div>
                 </button>
               );
@@ -1380,6 +1398,7 @@ export default function App() {
       <main className={`flex-1 min-w-0 min-h-0 flex flex-col ${activePeer ? 'flex' : 'hidden md:flex'}`}>
         {activePeer ? (
           <ChatBox
+            key={activePeer.id}
             currentUser={currentUser}
             activePeer={activePeer}
             isPeerOnline={isUserOnline(activePeer.id)}

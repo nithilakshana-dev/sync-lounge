@@ -290,6 +290,7 @@ describe('Sync Lounge interaction feedback', () => {
 
   it('labels icon-only account and call controls for assistive technology', async () => {
     renderLoggedInApp();
+    expect(screen.getByRole('heading', { name: 'Recent Conversations' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Settings' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Log out' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Copy username' })).toBeInTheDocument();
