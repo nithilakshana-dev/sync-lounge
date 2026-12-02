@@ -16,6 +16,9 @@ export default function CallOverlay({
   localStream,
   remoteStream,
   peerConnection,
+  peerOpen,
+  remotePeerId,
+  mediaTimedOut,
   onAccept,
   onReject,
   onEnd,
@@ -25,43 +28,60 @@ export default function CallOverlay({
   const [seconds, setSeconds] = useState(0);
   const [iceConnectionState, setIceConnectionState] = useState('new');
 
+  const [needsPlayback, setNeedsPlayback] = useState(false);
+  const [remoteTrackCount, setRemoteTrackCount] = useState(0);
   const localVideoRef = useRef(null);
-  const remoteVideoRef = useRef(null);
-  const remoteAudioRef = useRef(null);
+  const remoteMediaRef = useRef(null);
 
-  const attachRemoteVideo = useCallback(
-    (videoEl) => {
-      remoteVideoRef.current = videoEl;
-      if (!videoEl || !remoteStream) return;
-      videoEl.srcObject = remoteStream;
-      videoEl.muted = false;
-      videoEl.volume = 1;
-      videoEl.play().catch((error) => {
-        console.warn('Remote video playback was blocked:', error);
-      });
-    },
-    [remoteStream]
-  );
+  const playRemoteMedia = useCallback(async (element, stream) => {
+    try {
+      element.muted = false;
+      await element.play();
+      if (remoteMediaRef.current === element && element.srcObject === stream) {
+        setNeedsPlayback(false);
+      }
+    } catch (error) {
+      if (remoteMediaRef.current !== element || element.srcObject !== stream ||
+          error.name === 'AbortError') return;
+      setNeedsPlayback(true);
+      if (element.tagName === 'VIDEO') {
+        element.muted = true;
+        element.play().catch(() => {});
+      }
+    }
+  }, []);
+
+  const attachRemoteMedia = useCallback((element) => {
+    remoteMediaRef.current = element;
+    if (!element || element.srcObject === remoteStream) return;
+    element.srcObject = remoteStream;
+    if (remoteStream) playRemoteMedia(element, remoteStream);
+  }, [remoteStream, playRemoteMedia]);
 
   useEffect(() => {
     setCamOff(!isVideo);
     setMicMuted(false);
-  }, [isVideo, callState]);
+  }, [isVideo, localStream]);
+
+  const showLocalVideo = isVideo && localStream && !camOff &&
+    callState !== 'incoming' && callState !== 'ending';
+  useEffect(() => {
+    const element = localVideoRef.current;
+    if (showLocalVideo && element && element.srcObject !== localStream) {
+      element.srcObject = localStream;
+    }
+  }, [showLocalVideo, localStream]);
 
   useEffect(() => {
-    if (localVideoRef.current && localStream) {
-      localVideoRef.current.srcObject = localStream;
-      localVideoRef.current.play().catch(() => {});
-    }
-  }, [localStream, callState, camOff]);
-
-  useEffect(() => {
-    attachRemoteVideo(remoteVideoRef.current);
-    if (remoteAudioRef.current && remoteStream) {
-      remoteAudioRef.current.srcObject = remoteStream;
-      remoteAudioRef.current.play().catch(() => {});
-    }
-  }, [remoteStream, callState, attachRemoteVideo]);
+    const updateCount = () => setRemoteTrackCount(remoteStream?.getTracks().length || 0);
+    updateCount();
+    remoteStream?.addEventListener('addtrack', updateCount);
+    remoteStream?.addEventListener('removetrack', updateCount);
+    return () => {
+      remoteStream?.removeEventListener('addtrack', updateCount);
+      remoteStream?.removeEventListener('removetrack', updateCount);
+    };
+  }, [remoteStream]);
 
   useEffect(() => {
     if (!peerConnection) {
@@ -90,8 +110,9 @@ export default function CallOverlay({
       setSeconds(0);
       return;
     }
+    const startedAt = Date.now();
     const timer = setInterval(() => {
-      setSeconds((s) => s + 1);
+      setSeconds(Math.floor((Date.now() - startedAt) / 1000));
     }, 1000);
     return () => clearInterval(timer);
   }, [callState]);
@@ -121,6 +142,19 @@ export default function CallOverlay({
   };
 
   if (!callState || !remoteUser) return null;
+
+  const callDebug = (
+    <details className="mt-2 text-left text-[11px] text-zinc-300">
+      <summary className="w-fit cursor-pointer rounded bg-zinc-800 px-2 py-1">Call Debug</summary>
+      <dl className="mt-1 grid grid-cols-[auto_minmax(0,1fr)] gap-x-2 rounded bg-zinc-900 p-2">
+        <dt>Socket Call State</dt><dd>{callState}</dd>
+        <dt>Peer Open (Y/N)</dt><dd>{peerOpen ? 'Y' : 'N'}</dd>
+        <dt>Remote Peer ID</dt><dd className="break-all">{remotePeerId || '—'}</dd>
+        <dt>ICE Connection State</dt><dd>{iceConnectionState}</dd>
+        <dt>Remote Tracks Count</dt><dd>{remoteTrackCount}</dd>
+      </dl>
+    </details>
+  );
 
   if (callState === 'incoming') {
     return (
@@ -158,21 +192,23 @@ export default function CallOverlay({
             Accept
           </button>
         </div>
+        {callDebug}
       </div>
     );
   }
 
   const isEnding = callState === 'ending';
-  const mediaStatus =
-    iceConnectionState === 'connected' || iceConnectionState === 'completed'
-      ? 'Media connected'
-      : iceConnectionState === 'failed'
-      ? 'Media relay failed'
-      : iceConnectionState === 'disconnected'
-      ? 'Reconnecting media...'
-      : iceConnectionState === 'closed'
-      ? 'Media connection closed'
-      : 'Connecting media...';
+  const mediaConnected = remoteTrackCount > 0 &&
+    ['connected', 'completed'].includes(iceConnectionState);
+  const mediaStatus = mediaConnected
+    ? 'Media connected'
+    : mediaTimedOut
+    ? 'Media timed out. Check Call Debug.'
+    : iceConnectionState === 'failed'
+    ? 'Media connection failed'
+    : iceConnectionState === 'disconnected'
+    ? 'Reconnecting media...'
+    : 'Connecting media...';
 
   return (
     <div
@@ -180,7 +216,7 @@ export default function CallOverlay({
         isEnding ? 'animate-modal-exit pointer-events-none' : 'animate-modal-enter'
       }`}
     >
-      <audio ref={remoteAudioRef} autoPlay playsInline muted={isVideo} />
+      {!isVideo && !isEnding && <audio ref={attachRemoteMedia} autoPlay />}
 
       <div className="text-center mt-2">
         <h3 className="text-lg font-semibold text-zinc-100">
@@ -205,10 +241,9 @@ export default function CallOverlay({
           <p
             aria-live="polite"
             className={`text-[11px] mt-1 ${
-              iceConnectionState === 'connected' ||
-              iceConnectionState === 'completed'
+              mediaConnected
                 ? 'text-emerald-400'
-                : iceConnectionState === 'failed'
+                : mediaTimedOut || iceConnectionState === 'failed'
                 ? 'text-red-400'
                 : 'text-zinc-500'
             }`}
@@ -216,6 +251,18 @@ export default function CallOverlay({
             {mediaStatus}
           </p>
         )}
+        {remoteStream && needsPlayback && (
+          <button
+            type="button"
+            className="mt-2 rounded bg-zinc-800 px-3 py-1 text-xs text-zinc-100"
+            onClick={() => {
+              if (remoteMediaRef.current) playRemoteMedia(remoteMediaRef.current, remoteStream);
+            }}
+          >
+            Enable remote audio
+          </button>
+        )}
+        {callDebug}
       </div>
 
       <div
@@ -229,7 +276,7 @@ export default function CallOverlay({
       >
         {isVideo && remoteStream && !isEnding ? (
           <video
-            ref={attachRemoteVideo}
+            ref={attachRemoteMedia}
             autoPlay
             playsInline
             className="w-full h-full object-cover animate-modal-enter"
@@ -263,7 +310,7 @@ export default function CallOverlay({
                   <span>
                     {callState === 'calling'
                       ? 'Waiting for answer...'
-                      : 'Voice Active'}
+                      : mediaConnected ? 'Voice Active' : 'Waiting for remote media...'}
                   </span>
                 </>
               )}
@@ -271,7 +318,7 @@ export default function CallOverlay({
           </div>
         )}
 
-        {isVideo && localStream && !camOff && !isEnding && (
+        {showLocalVideo && (
           <video
             ref={localVideoRef}
             autoPlay

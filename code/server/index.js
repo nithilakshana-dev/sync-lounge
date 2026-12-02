@@ -1,6 +1,8 @@
 import express from 'express';
 import http from 'http';
 import { Server } from 'socket.io';
+import { ExpressPeerServer } from 'peer';
+import { WebSocketServer } from 'ws';
 import cors from 'cors';
 import crypto from 'crypto';
 import bcrypt from 'bcryptjs';
@@ -35,6 +37,26 @@ const io = new Server(server, {
 });
 
 app.use(cors(corsOptions));
+app.use('/peerjs', ExpressPeerServer(server, {
+  proxied: true,
+  createWebSocketServer: ({ path }) => {
+    const broker = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024 });
+    server.on('upgrade', (request, connection, head) => {
+      // Socket.IO handles upgrades on its own path.
+      if (request.url?.split('?')[0] !== path) return;
+      corsOptions.origin(request.headers.origin, (error) => {
+        if (error) {
+          connection.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+          return;
+        }
+        broker.handleUpgrade(request, connection, head, (client) => {
+          broker.emit('connection', client, request);
+        });
+      });
+    });
+    return broker;
+  },
+}));
 app.use(express.json({ limit: '100kb' }));
 
 const authLimiter = rateLimit({
@@ -87,12 +109,11 @@ function getUserSocketId(userId) {
   return socketIds?.values().next().value;
 }
 
-function emitToUser(userId, event, payload) {
-  const socketIds = onlineUsers.get(String(userId).toLowerCase());
-  if (!socketIds) return;
-  for (const socketId of socketIds) {
-    io.to(socketId).emit(event, payload);
-  }
+function finishCall(call, socket, event) {
+  const other = socket === call.caller ? call.callee : call.caller;
+  call.caller.data.call = null;
+  call.callee.data.call = null;
+  other.emit(event, { callId: call.id });
 }
 
 function removeSocketPresence(socket) {
@@ -405,6 +426,7 @@ io.on('connection', (socket) => {
 
     const userId = String(rawUserId).toLowerCase();
     if (socket.userId && socket.userId !== userId) {
+      if (socket.data.call) finishCall(socket.data.call, socket, 'call:ended');
       removeSocketPresence(socket);
     }
 
@@ -416,11 +438,12 @@ io.on('connection', (socket) => {
     }
     socketIds.add(socket.id);
     socket.userId = userId;
+    socket.data.peerId = typeof user?.peerId === 'string' && user.peerId ? user.peerId : null;
 
     if (!wasOnline) {
       io.emit('user-online', { userId });
+      broadcastOnlineUsers();
     }
-    broadcastOnlineUsers();
   });
 
   socket.on('get-online-users', () => {
@@ -472,32 +495,57 @@ io.on('connection', (socket) => {
     }
   });
 
-  // WebRTC Voice & Video Call Signaling
-  socket.on('call:initiate', ({ caller, receiverId, peerId, isVideo }) => {
-    const receiverSocketId = getUserSocketId(receiverId);
-    if (!receiverSocketId) {
-      socket.emit('call:unavailable', { reason: 'User is offline' });
+  // Bind each call to the two sockets that actually own its media peers.
+  socket.on('call:initiate', ({ callId, caller, receiverId, isVideo } = {}) => {
+    const unavailable = (reason) => socket.emit('call:unavailable', { callId, reason });
+    if (!callId || !socket.userId || !socket.data.peerId ||
+        String(caller?.id).toLowerCase() !== socket.userId) {
+      return unavailable('Call service is still connecting.');
+    }
+
+    const targetId = String(receiverId).toLowerCase();
+    const candidates = [...(onlineUsers.get(targetId) || [])]
+      .map((id) => io.sockets.sockets.get(id))
+      .filter(Boolean);
+    if (candidates.length === 0) return unavailable('User is offline');
+
+    const available = candidates.filter((candidate) => !candidate.data.call);
+    const callee = available.find((candidate) => candidate.data.peerId) || available[0];
+    if (!callee || targetId === socket.userId || socket.data.call) {
+      return unavailable('User is busy');
+    }
+
+    const call = { id: callId, caller: socket, callee, callerPeerId: socket.data.peerId, accepted: false };
+    socket.data.call = callee.data.call = call;
+    callee.emit('call:incoming', { callId, caller, peerId: call.callerPeerId, isVideo });
+  });
+
+  socket.on('call:accepted', ({ callId, to, peerId } = {}) => {
+    const call = socket.data.call;
+    if (!call || call.id !== callId || call.callee !== socket || call.accepted ||
+        call.caller.userId !== String(to).toLowerCase()) return;
+
+    if (!peerId || socket.data.peerId !== peerId || call.caller.data.peerId !== call.callerPeerId) {
+      finishCall(call, socket, 'call:ended');
+      socket.emit('call:unavailable', { callId, reason: 'Call service disconnected. Please try again.' });
       return;
     }
-    io.to(receiverSocketId).emit('call:incoming', { caller, peerId, isVideo });
+
+    call.accepted = true;
+    socket.emit('call:accepted', { callId, peerId: call.callerPeerId });
+    call.caller.emit('call:accepted', { callId, peerId });
   });
 
-  socket.on('call:accept', ({ callerId, receiverPeerId }) => {
-    emitToUser(callerId, 'call:accepted', { receiverPeerId });
-  });
-
-  socket.on('call:reject', ({ callerId }) => {
-    const callerSocketId = getUserSocketId(callerId);
-    if (callerSocketId) {
-      io.to(callerSocketId).emit('call:rejected');
+  socket.on('call:reject', ({ callId } = {}) => {
+    const call = socket.data.call;
+    if (call?.id === callId && call.callee === socket && !call.accepted) {
+      finishCall(call, socket, 'call:rejected');
     }
   });
 
-  socket.on('call:end', ({ targetUserId }) => {
-    const targetSocketId = getUserSocketId(targetUserId);
-    if (targetSocketId) {
-      io.to(targetSocketId).emit('call:ended');
-    }
+  socket.on('call:end', ({ callId } = {}) => {
+    const call = socket.data.call;
+    if (call?.id === callId) finishCall(call, socket, 'call:ended');
   });
 
   // Synchronized Music Room Signaling & Playback Sync
@@ -533,6 +581,7 @@ io.on('connection', (socket) => {
   });
 
   socket.on('disconnect', () => {
+    if (socket.data.call) finishCall(socket.data.call, socket, 'call:ended');
     removeSocketPresence(socket);
   });
 });
