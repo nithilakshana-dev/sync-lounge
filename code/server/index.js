@@ -69,8 +69,38 @@ function generateTagCode() {
   return Math.floor(1000 + Math.random() * 9000).toString();
 }
 
-// Track online users: Map<userId, socketId>
+// Track every active socket for each normalized user ID.
 const onlineUsers = new Map();
+
+function getOnlineUserIds() {
+  return Array.from(onlineUsers.keys());
+}
+
+function broadcastOnlineUsers() {
+  const userIds = getOnlineUserIds();
+  io.emit('online-users', userIds);
+  io.emit('presence:update', userIds);
+}
+
+function getUserSocketId(userId) {
+  const socketIds = onlineUsers.get(String(userId).toLowerCase());
+  return socketIds?.values().next().value;
+}
+
+function removeSocketPresence(socket) {
+  if (!socket.userId) return;
+
+  const userId = socket.userId;
+  const socketIds = onlineUsers.get(userId);
+  socketIds?.delete(socket.id);
+  socket.userId = null;
+
+  if (socketIds?.size === 0) {
+    onlineUsers.delete(userId);
+    io.emit('user-offline', { userId });
+    broadcastOnlineUsers();
+  }
+}
 
 // Health check for Render
 app.get('/health', (_req, res) => {
@@ -359,10 +389,34 @@ app.get('/api/conversations/:userId', async (req, res) => {
 // --- SOCKET.IO REAL-TIME EVENTS ---
 
 io.on('connection', (socket) => {
-  socket.on('user:online', (userId) => {
+  socket.on('user:online', (user) => {
+    const rawUserId = user && typeof user === 'object' ? user.id : user;
+    if (rawUserId === undefined || rawUserId === null || String(rawUserId).trim() === '') {
+      return;
+    }
+
+    const userId = String(rawUserId).toLowerCase();
+    if (socket.userId && socket.userId !== userId) {
+      removeSocketPresence(socket);
+    }
+
+    let socketIds = onlineUsers.get(userId);
+    const wasOnline = Boolean(socketIds?.size);
+    if (!socketIds) {
+      socketIds = new Set();
+      onlineUsers.set(userId, socketIds);
+    }
+    socketIds.add(socket.id);
     socket.userId = userId;
-    onlineUsers.set(userId, socket.id);
-    io.emit('presence:update', Array.from(onlineUsers.keys()));
+
+    if (!wasOnline) {
+      io.emit('user-online', { userId });
+    }
+    broadcastOnlineUsers();
+  });
+
+  socket.on('get-online-users', () => {
+    socket.emit('online-users', getOnlineUserIds());
   });
 
   // 1-on-1 Direct Messages
@@ -381,7 +435,7 @@ io.on('connection', (socket) => {
 
       socket.emit('dm:receive', savedMsg);
 
-      const receiverSocketId = onlineUsers.get(receiverId);
+      const receiverSocketId = getUserSocketId(receiverId);
       if (receiverSocketId) {
         io.to(receiverSocketId).emit('dm:receive', savedMsg);
 
@@ -404,7 +458,7 @@ io.on('connection', (socket) => {
   });
 
   socket.on('dm:typing', ({ senderId, receiverId, isTyping }) => {
-    const receiverSocketId = onlineUsers.get(receiverId);
+    const receiverSocketId = getUserSocketId(receiverId);
     if (receiverSocketId) {
       io.to(receiverSocketId).emit('dm:typing', { senderId, isTyping });
     }
@@ -412,7 +466,7 @@ io.on('connection', (socket) => {
 
   // WebRTC Voice & Video Call Signaling
   socket.on('call:initiate', ({ caller, receiverId, peerId, isVideo }) => {
-    const receiverSocketId = onlineUsers.get(receiverId);
+    const receiverSocketId = getUserSocketId(receiverId);
     if (!receiverSocketId) {
       socket.emit('call:unavailable', { reason: 'User is offline' });
       return;
@@ -421,21 +475,21 @@ io.on('connection', (socket) => {
   });
 
   socket.on('call:accept', ({ callerId, receiverPeerId }) => {
-    const callerSocketId = onlineUsers.get(callerId);
+    const callerSocketId = getUserSocketId(callerId);
     if (callerSocketId) {
       io.to(callerSocketId).emit('call:accepted', { receiverPeerId });
     }
   });
 
   socket.on('call:reject', ({ callerId }) => {
-    const callerSocketId = onlineUsers.get(callerId);
+    const callerSocketId = getUserSocketId(callerId);
     if (callerSocketId) {
       io.to(callerSocketId).emit('call:rejected');
     }
   });
 
   socket.on('call:end', ({ targetUserId }) => {
-    const targetSocketId = onlineUsers.get(targetUserId);
+    const targetSocketId = getUserSocketId(targetUserId);
     if (targetSocketId) {
       io.to(targetSocketId).emit('call:ended');
     }
@@ -443,7 +497,7 @@ io.on('connection', (socket) => {
 
   // Synchronized Music Room Signaling & Playback Sync
   socket.on('music:invite', ({ host, receiverId, roomId }) => {
-    const receiverSocketId = onlineUsers.get(receiverId);
+    const receiverSocketId = getUserSocketId(receiverId);
     if (!receiverSocketId) {
       socket.emit('music:unavailable', { reason: 'User is offline' });
       return;
@@ -474,10 +528,7 @@ io.on('connection', (socket) => {
   });
 
   socket.on('disconnect', () => {
-    if (socket.userId) {
-      onlineUsers.delete(socket.userId);
-      io.emit('presence:update', Array.from(onlineUsers.keys()));
-    }
+    removeSocketPresence(socket);
   });
 });
 

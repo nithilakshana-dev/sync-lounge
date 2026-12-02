@@ -18,6 +18,7 @@ import CallOverlay from './components/CallOverlay';
 import MusicRoomModal from './components/MusicRoomModal';
 
 const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:5000';
+const normalizeUserId = (id) => String(id).toLowerCase();
 const socket = io(API_URL, { autoConnect: false });
 const PEER_CONFIG = {
   config: {
@@ -185,8 +186,34 @@ export default function App() {
   useEffect(() => {
     if (!currentUser) return;
 
-    socket.connect();
-    socket.emit('user:online', currentUser.id);
+    const handleOnlineUsers = (ids) => {
+      if (Array.isArray(ids)) {
+        setOnlineUserIds(ids.map(normalizeUserId));
+      }
+    };
+    const handleUserOnline = ({ userId }) => {
+      const normalizedId = normalizeUserId(userId);
+      setOnlineUserIds((prev) =>
+        prev.includes(normalizedId) ? prev : [...prev, normalizedId]
+      );
+    };
+    const handleUserOffline = ({ userId }) => {
+      const normalizedId = normalizeUserId(userId);
+      setOnlineUserIds((prev) => prev.filter((id) => id !== normalizedId));
+    };
+    const handleConnect = () => {
+      socket.emit('user:online', {
+        id: currentUser.id,
+        username: currentUser.username,
+      });
+      socket.emit('get-online-users');
+    };
+
+    socket.on('online-users', handleOnlineUsers);
+    socket.on('presence:update', handleOnlineUsers);
+    socket.on('user-online', handleUserOnline);
+    socket.on('user-offline', handleUserOffline);
+    socket.on('connect', handleConnect);
 
     const peer = new Peer(undefined, PEER_CONFIG);
     peerInstanceRef.current = peer;
@@ -210,10 +237,6 @@ export default function App() {
         setCallState('connected');
       });
       incomingCall.on('close', () => cleanupCall(true));
-    });
-
-    socket.on('presence:update', (ids) => {
-      setOnlineUserIds(ids);
     });
 
     socket.on('dm:incoming_contact', ({ sender, lastMessage }) => {
@@ -279,8 +302,14 @@ export default function App() {
       setIncomingMusicInvite({ host, roomId });
     });
 
+    socket.connect();
+
     return () => {
-      socket.off('presence:update');
+      socket.off('online-users', handleOnlineUsers);
+      socket.off('presence:update', handleOnlineUsers);
+      socket.off('user-online', handleUserOnline);
+      socket.off('user-offline', handleUserOffline);
+      socket.off('connect', handleConnect);
       socket.off('dm:incoming_contact');
       socket.off('dm:receive');
       socket.off('call:incoming');
@@ -614,6 +643,8 @@ export default function App() {
   const activeTheme = previewTheme || currentUser?.theme || 'dark';
   const isLight = activeTheme === 'light';
   const isMidnight = activeTheme === 'midnight';
+  const isUserOnline = (userId) =>
+    onlineUserIds.includes(normalizeUserId(userId));
 
   return (
     <div
@@ -716,7 +747,7 @@ export default function App() {
             </div>
           ) : (
             contacts.map((person) => {
-              const isOnline = onlineUserIds.includes(person.id);
+              const isOnline = isUserOnline(person.id);
               const isSelected = activePeer?.id === person.id;
               const unreadCount = unreadCounts[person.id] || 0;
               return (
@@ -784,7 +815,7 @@ export default function App() {
           <ChatBox
             currentUser={currentUser}
             activePeer={activePeer}
-            isPeerOnline={onlineUserIds.includes(activePeer.id)}
+            isPeerOnline={isUserOnline(activePeer.id)}
             socket={socket}
             apiUrl={API_URL}
             onStartCall={handleStartCall}
