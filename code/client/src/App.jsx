@@ -20,11 +20,38 @@ import MusicRoomModal from './components/MusicRoomModal';
 const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:5000';
 const normalizeUserId = (id) => String(id).toLowerCase();
 const socket = io(API_URL, { autoConnect: false });
+const turnUrls = (import.meta.env.VITE_TURN_URL || '')
+  .split(',')
+  .map((url) => url.trim())
+  .filter(Boolean);
+const turnUsername = import.meta.env.VITE_TURN_USERNAME;
+const turnCredential = import.meta.env.VITE_TURN_CREDENTIAL;
+const hasPartialTurnConfig =
+  turnUrls.length > 0 || turnUsername || turnCredential;
+if (
+  hasPartialTurnConfig &&
+  (!turnUrls.length || !turnUsername || !turnCredential)
+) {
+  console.error(
+    'VITE_TURN_URL, VITE_TURN_USERNAME, and VITE_TURN_CREDENTIAL must be set together.'
+  );
+}
 const PEER_CONFIG = {
   config: {
     iceServers: [
       { urls: 'stun:stun.l.google.com:19302' },
       { urls: 'stun:stun1.l.google.com:19302' },
+      { urls: 'stun:stun2.l.google.com:19302' },
+      { urls: 'stun:global.stun.twilio.com:3478' },
+      ...(turnUrls.length && turnUsername && turnCredential
+        ? [
+            {
+              urls: turnUrls,
+              username: turnUsername,
+              credential: turnCredential,
+            },
+          ]
+        : []),
       {
         urls: 'turn:openrelay.metered.ca:80',
         username: 'openrelayproject',
@@ -36,6 +63,7 @@ const PEER_CONFIG = {
         credential: 'openrelayproject',
       },
     ],
+    iceCandidatePoolSize: 10,
   },
 };
 const configuredPeerConnections = new WeakSet();
@@ -123,11 +151,50 @@ export default function App() {
   const [isVideoCall, setIsVideoCall] = useState(false);
   const [localStream, setLocalStream] = useState(null);
   const [remoteStream, setRemoteStream] = useState(null);
+  const [peerConnection, setPeerConnection] = useState(null);
 
   // Phase 4: Music Room States
   const [musicRoomId, setMusicRoomId] = useState(null);
   const [musicPeer, setMusicPeer] = useState(null);
   const [incomingMusicInvite, setIncomingMusicInvite] = useState(null);
+
+  const ensurePeerReady = async () => {
+    const peer = peerInstanceRef.current;
+    if (!peer) throw new Error('Call service is not initialized.');
+    if (peer.disconnected) peer.reconnect();
+
+    if (peer.open && peer.id) {
+      myPeerIdRef.current = peer.id;
+      return peer.id;
+    }
+
+    return new Promise((resolve, reject) => {
+      let completed = false;
+      const finish = (error, peerId) => {
+        if (completed) return;
+        completed = true;
+        clearTimeout(timeout);
+        peer.off('open', handleOpen);
+        peer.off('error', handleError);
+        if (error) {
+          reject(error);
+        } else {
+          myPeerIdRef.current = peerId;
+          resolve(peerId);
+        }
+      };
+      const handleOpen = (peerId) => finish(null, peerId);
+      const handleError = (error) => finish(error);
+      const timeout = setTimeout(
+        () => finish(new Error('Timed out reconnecting the call service.')),
+        15000
+      );
+
+      peer.on('open', handleOpen);
+      peer.on('error', handleError);
+      if (peer.open && peer.id) handleOpen(peer.id);
+    });
+  };
 
   useEffect(() => {
     localStorage.setItem('sync_lounge_unread', JSON.stringify(unreadCounts));
@@ -157,6 +224,7 @@ export default function App() {
     }
     setLocalStream(null);
     setRemoteStream(null);
+    setPeerConnection(null);
 
     if (animateExit) {
       setCallState((prev) => (prev && prev !== 'incoming' ? 'ending' : null));
@@ -225,18 +293,18 @@ export default function App() {
     peer.on('call', (incomingCall) => {
       configureMediaCall(incomingCall);
       activeMediaCallRef.current = incomingCall;
-
-      if (localStreamRef.current) {
-        incomingCall.answer(localStreamRef.current);
-      } else {
-        pendingIncomingCallRef.current = incomingCall;
-      }
-
       incomingCall.on('stream', (stream) => {
         setRemoteStream(stream);
         setCallState('connected');
       });
       incomingCall.on('close', () => cleanupCall(true));
+
+      if (localStreamRef.current) {
+        incomingCall.answer(localStreamRef.current);
+        setPeerConnection(incomingCall.peerConnection);
+      } else {
+        pendingIncomingCallRef.current = incomingCall;
+      }
     });
 
     socket.on('dm:incoming_contact', ({ sender, lastMessage }) => {
@@ -268,19 +336,31 @@ export default function App() {
       setCallState('incoming');
     });
 
-    socket.on('call:accepted', ({ receiverPeerId }) => {
-      if (peerInstanceRef.current && localStreamRef.current) {
-        const mediaCall = peerInstanceRef.current.call(
-          receiverPeerId,
-          localStreamRef.current
-        );
+    socket.on('call:accepted', async ({ receiverPeerId }) => {
+      if (!localStreamRef.current) return;
+      setCallState((state) => (state === 'calling' ? 'connected' : state));
+
+      try {
+        await ensurePeerReady();
+        const peer = peerInstanceRef.current;
+        const stream = localStreamRef.current;
+        if (!peer || !stream) return;
+
+        const mediaCall = peer.call(receiverPeerId, stream);
         configureMediaCall(mediaCall);
         activeMediaCallRef.current = mediaCall;
-        mediaCall.on('stream', (stream) => {
-          setRemoteStream(stream);
+        setPeerConnection(mediaCall.peerConnection);
+        mediaCall.on('stream', (remoteMedia) => {
+          setRemoteStream(remoteMedia);
           setCallState('connected');
         });
         mediaCall.on('close', () => cleanupCall(true));
+      } catch (error) {
+        console.error('Failed to establish the outgoing media call:', error);
+        if (localStreamRef.current) {
+          alert('Could not reconnect to the call service. Please try again.');
+          cleanupCall(false);
+        }
       }
     });
 
@@ -325,8 +405,13 @@ export default function App() {
 
   const handleStartCall = async (withVideo) => {
     if (!activePeer) return;
-    if (!myPeerIdRef.current) {
-      alert('Call service is still connecting. Please try again in 2 seconds.');
+
+    let callerPeerId;
+    try {
+      callerPeerId = await ensurePeerReady();
+    } catch (error) {
+      console.error('Call service is not ready:', error);
+      alert('Call service is still connecting. Please try again shortly.');
       return;
     }
 
@@ -348,7 +433,7 @@ export default function App() {
           full_handle: currentUser.full_handle,
         },
         receiverId: activePeer.id,
-        peerId: myPeerIdRef.current,
+        peerId: callerPeerId,
         isVideo: withVideo,
       });
     } catch {
@@ -357,6 +442,16 @@ export default function App() {
   };
 
   const handleAcceptCall = async () => {
+    let receiverPeerId;
+    try {
+      receiverPeerId = await ensurePeerReady();
+    } catch (error) {
+      console.error('Call service is not ready:', error);
+      alert('Call service is unavailable. Please try again shortly.');
+      handleRejectCall();
+      return;
+    }
+
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: true,
@@ -368,12 +463,13 @@ export default function App() {
 
       if (pendingIncomingCallRef.current) {
         pendingIncomingCallRef.current.answer(stream);
+        setPeerConnection(pendingIncomingCallRef.current.peerConnection);
         pendingIncomingCallRef.current = null;
       }
 
       socket.emit('call:accept', {
         callerId: callRemoteUser.id,
-        receiverPeerId: myPeerIdRef.current,
+        receiverPeerId,
       });
     } catch {
       alert('Could not access microphone/camera.');
@@ -848,6 +944,7 @@ export default function App() {
         isVideo={isVideoCall}
         localStream={localStream}
         remoteStream={remoteStream}
+        peerConnection={peerConnection}
         onAccept={handleAcceptCall}
         onReject={handleRejectCall}
         onEnd={handleEndCall}

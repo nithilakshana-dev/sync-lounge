@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useRef, useCallback } from 'react';
 import {
   Phone,
   PhoneOff,
@@ -15,6 +15,7 @@ export default function CallOverlay({
   isVideo,
   localStream,
   remoteStream,
+  peerConnection,
   onAccept,
   onReject,
   onEnd,
@@ -22,10 +23,25 @@ export default function CallOverlay({
   const [micMuted, setMicMuted] = useState(false);
   const [camOff, setCamOff] = useState(!isVideo);
   const [seconds, setSeconds] = useState(0);
+  const [iceConnectionState, setIceConnectionState] = useState('new');
 
   const localVideoRef = useRef(null);
   const remoteVideoRef = useRef(null);
   const remoteAudioRef = useRef(null);
+
+  const attachRemoteVideo = useCallback(
+    (videoEl) => {
+      remoteVideoRef.current = videoEl;
+      if (!videoEl || !remoteStream) return;
+      videoEl.srcObject = remoteStream;
+      videoEl.muted = false;
+      videoEl.volume = 1;
+      videoEl.play().catch((error) => {
+        console.warn('Remote video playback was blocked:', error);
+      });
+    },
+    [remoteStream]
+  );
 
   useEffect(() => {
     setCamOff(!isVideo);
@@ -40,15 +56,34 @@ export default function CallOverlay({
   }, [localStream, callState, camOff]);
 
   useEffect(() => {
-    if (remoteVideoRef.current && remoteStream) {
-      remoteVideoRef.current.srcObject = remoteStream;
-      remoteVideoRef.current.play().catch(() => {});
-    }
+    attachRemoteVideo(remoteVideoRef.current);
     if (remoteAudioRef.current && remoteStream) {
       remoteAudioRef.current.srcObject = remoteStream;
       remoteAudioRef.current.play().catch(() => {});
     }
-  }, [remoteStream, callState]);
+  }, [remoteStream, callState, attachRemoteVideo]);
+
+  useEffect(() => {
+    if (!peerConnection) {
+      setIceConnectionState('new');
+      return;
+    }
+
+    const updateIceConnectionState = () => {
+      setIceConnectionState(peerConnection.iceConnectionState);
+    };
+    updateIceConnectionState();
+    peerConnection.addEventListener(
+      'iceconnectionstatechange',
+      updateIceConnectionState
+    );
+    return () => {
+      peerConnection.removeEventListener(
+        'iceconnectionstatechange',
+        updateIceConnectionState
+      );
+    };
+  }, [peerConnection]);
 
   useEffect(() => {
     if (callState !== 'connected') {
@@ -128,6 +163,16 @@ export default function CallOverlay({
   }
 
   const isEnding = callState === 'ending';
+  const mediaStatus =
+    iceConnectionState === 'connected' || iceConnectionState === 'completed'
+      ? 'Media connected'
+      : iceConnectionState === 'failed'
+      ? 'Media relay failed'
+      : iceConnectionState === 'disconnected'
+      ? 'Reconnecting media...'
+      : iceConnectionState === 'closed'
+      ? 'Media connection closed'
+      : 'Connecting media...';
 
   return (
     <div
@@ -156,6 +201,21 @@ export default function CallOverlay({
             ? 'Ringing...'
             : `Connected • ${formatDuration(seconds)}`}
         </p>
+        {callState === 'connected' && !isEnding && (
+          <p
+            aria-live="polite"
+            className={`text-[11px] mt-1 ${
+              iceConnectionState === 'connected' ||
+              iceConnectionState === 'completed'
+                ? 'text-emerald-400'
+                : iceConnectionState === 'failed'
+                ? 'text-red-400'
+                : 'text-zinc-500'
+            }`}
+          >
+            {mediaStatus}
+          </p>
+        )}
       </div>
 
       <div
@@ -169,7 +229,7 @@ export default function CallOverlay({
       >
         {isVideo && remoteStream && !isEnding ? (
           <video
-            ref={remoteVideoRef}
+            ref={attachRemoteVideo}
             autoPlay
             playsInline
             className="w-full h-full object-cover animate-modal-enter"

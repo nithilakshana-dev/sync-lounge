@@ -18,6 +18,9 @@ Render supplies `PORT` automatically. The server listens on `process.env.PORT` a
 
 - Set the project root directory to `code/client`.
 - Set `VITE_API_URL` to the deployed Render backend base URL, without a trailing slash (for example, `https://your-api.onrender.com`).
+- Optionally set `VITE_TURN_URL`, `VITE_TURN_USERNAME`, and `VITE_TURN_CREDENTIAL` to configure a TURN relay. `VITE_TURN_URL` accepts one or more comma-separated URLs.
 - Use `npm run build` as the build command and `dist` as the output directory.
+
+Vite exposes these TURN values in the browser bundle. Use provider-issued, short-lived credentials for production; public fallback TURN entries remain configured.
 
 The Vercel rewrite configuration serves the SPA entry point for client-side routes.

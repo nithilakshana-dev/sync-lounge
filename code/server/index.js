@@ -87,6 +87,14 @@ function getUserSocketId(userId) {
   return socketIds?.values().next().value;
 }
 
+function emitToUser(userId, event, payload) {
+  const socketIds = onlineUsers.get(String(userId).toLowerCase());
+  if (!socketIds) return;
+  for (const socketId of socketIds) {
+    io.to(socketId).emit(event, payload);
+  }
+}
+
 function removeSocketPresence(socket) {
   if (!socket.userId) return;
 
@@ -475,10 +483,7 @@ io.on('connection', (socket) => {
   });
 
   socket.on('call:accept', ({ callerId, receiverPeerId }) => {
-    const callerSocketId = getUserSocketId(callerId);
-    if (callerSocketId) {
-      io.to(callerSocketId).emit('call:accepted', { receiverPeerId });
-    }
+    emitToUser(callerId, 'call:accepted', { receiverPeerId });
   });
 
   socket.on('call:reject', ({ callerId }) => {
