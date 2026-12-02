@@ -8,6 +8,7 @@ import {
   LogOut,
   Radio,
 } from 'lucide-react';
+import { getErrorMessage, logClientError } from '../lib/api';
 
 function extractYouTubeId(url) {
   const regex =
@@ -28,6 +29,9 @@ export default function MusicRoomModal({
   const [urlInput, setUrlInput] = useState('');
   const [titleInput, setTitleInput] = useState('');
   const [error, setError] = useState('');
+  const [joinError, setJoinError] = useState('');
+  const [joining, setJoining] = useState(false);
+  const retryJoinRef = useRef(null);
 
   const [queue, setQueue] = useState([
     {
@@ -45,7 +49,33 @@ export default function MusicRoomModal({
   const currentTrack = queue[currentIndex] || null;
 
   useEffect(() => {
-    socket.emit('music:join', { roomId, user: currentUser });
+    const joinRoom = () => {
+      setJoining(true);
+      setJoinError('');
+      const fail = (failure) => {
+        logClientError('music-join', failure);
+        setJoinError(getErrorMessage(failure, 'music'));
+        setJoining(false);
+      };
+
+      if (!socket.connected) {
+        fail(new Error('Realtime connection unavailable'));
+        return;
+      }
+
+      socket.timeout(12000).emit(
+        'music:join',
+        { roomId, user: currentUser },
+        (timeoutError, response) => {
+          if (timeoutError || response?.error) {
+            fail(timeoutError || new Error('Music room join rejected'));
+            return;
+          }
+          setJoining(false);
+        }
+      );
+    };
+    retryJoinRef.current = joinRoom;
 
     const initPlayer = () => {
       if (playerRef.current) return;
@@ -134,6 +164,8 @@ export default function MusicRoomModal({
       alert(`${peerUser?.username || 'Your friend'} left the Music Room.`);
       onLeave();
     });
+
+    joinRoom();
 
     return () => {
       socket.off('music:queue_added');
@@ -260,6 +292,7 @@ export default function MusicRoomModal({
             <div className="flex items-center gap-2 shrink-0">
               <button
                 onClick={handlePlayPause}
+                aria-label={isPlaying ? 'Pause music for everyone' : 'Play music for everyone'}
                 className="p-3 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-zinc-950 transition cursor-pointer"
                 title={isPlaying ? 'Pause for Everyone' : 'Play for Everyone'}
               >
@@ -267,6 +300,7 @@ export default function MusicRoomModal({
               </button>
               <button
                 onClick={handleNextTrack}
+                aria-label="Next track"
                 className="p-3 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-zinc-200 transition cursor-pointer"
                 title="Next Track"
               >
@@ -305,7 +339,21 @@ export default function MusicRoomModal({
                 Add
               </button>
             </div>
-            {error && <p className="text-[11px] text-red-400">{error}</p>}
+            {error && <p role="alert" className="text-[11px] text-red-400">{error}</p>}
+            {joinError && (
+              <div role="alert" className="text-[11px] text-red-400">
+                <p>{joinError}</p>
+                <button
+                  type="button"
+                  disabled={joining}
+                  aria-busy={joining}
+                  onClick={() => retryJoinRef.current?.()}
+                  className="mt-1 font-semibold underline underline-offset-2"
+                >
+                  {joining ? 'Joining...' : 'Retry'}
+                </button>
+              </div>
+            )}
           </form>
 
           <div className="flex-1 overflow-y-auto space-y-2 pr-1">

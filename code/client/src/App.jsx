@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useRef, useCallback } from 'react';
 import { io } from 'socket.io-client';
 import Peer from 'peerjs';
 import {
@@ -11,11 +11,13 @@ import {
   Check,
   Lock,
   User,
+  LoaderCircle,
 } from 'lucide-react';
 import ChatBox from './components/ChatBox';
 import ProfileModal from './components/ProfileModal';
 import CallOverlay from './components/CallOverlay';
 import MusicRoomModal from './components/MusicRoomModal';
+import { getErrorMessage, logClientError, requestJson } from './lib/api';
 
 const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:5000';
 const normalizeUserId = (id) => String(id).toLowerCase();
@@ -40,14 +42,11 @@ const MEDIA_RETRY_MS = 5000;
 
 const getIceServers = async () => {
   try {
-    const response = await fetch(`${API_URL}/api/turn-credentials`, {
-      signal: AbortSignal.timeout(4000),
-    });
-    if (!response.ok) {
-      throw new Error(`TURN credentials endpoint responded with HTTP ${response.status}`);
-    }
-
-    const { iceServers } = await response.json();
+    const { iceServers } = await requestJson(
+      `${API_URL}/api/turn-credentials`,
+      {},
+      { context: 'turn', timeoutMs: 4000, silent: true }
+    );
     const validIceServers =
       Array.isArray(iceServers) &&
       iceServers.length > 0 &&
@@ -64,7 +63,7 @@ const getIceServers = async () => {
     }
     return iceServers;
   } catch (error) {
-    console.warn('Using STUN fallback after TURN credential lookup failed:', error);
+    logClientError('turn-credentials', error);
     return FALLBACK_ICE_SERVERS;
   }
 };
@@ -96,7 +95,7 @@ const monitorIceConnection = (peerConnection) => {
     try {
       peerConnection.restartIce();
     } catch (error) {
-      console.warn('Could not restart the ICE connection:', error);
+      logClientError('ice-restart', error);
     }
   };
 
@@ -163,11 +162,22 @@ export default function App() {
   const [passwordInput, setPasswordInput] = useState('');
   const [authError, setAuthError] = useState('');
   const [loading, setLoading] = useState(false);
+  const [authStatus, setAuthStatus] = useState('');
+  const [authRetry, setAuthRetry] = useState(null);
+  const [appError, setAppError] = useState(null);
 
   const [onlineUserIds, setOnlineUserIds] = useState([]);
   const [searchHandle, setSearchHandle] = useState('');
-  const [searchError, setSearchError] = useState('');
+  const [searchState, setSearchState] = useState({
+    status: 'idle',
+    query: '',
+    error: '',
+    user: null,
+    canRetry: false,
+    retryOnSuccess: false,
+  });
   const [contacts, setContacts] = useState([]);
+  const [quickStartDismissedFor, setQuickStartDismissedFor] = useState(null);
 
   const [unreadCounts, setUnreadCounts] = useState(() => {
     const saved = localStorage.getItem('sync_lounge_unread');
@@ -183,12 +193,21 @@ export default function App() {
 
   const peerInstanceRef = useRef(null);
   const peerInitializationRef = useRef(null);
+  const callRetryRef = useRef(null);
+  const musicRetryRef = useRef(null);
+  const searchDebounceRef = useRef(null);
+  const searchControllerRef = useRef(null);
   const activeMediaCallRef = useRef(null);
   const localStreamRef = useRef(null);
   const callRef = useRef(null);
   const exitTimerRef = useRef(null);
 
   const userId = currentUser?.id;
+  const showQuickStart = Boolean(
+    userId &&
+    quickStartDismissedFor !== userId &&
+    localStorage.getItem(`sync_lounge_quickstart_dismissed_${userId}`) !== 'true'
+  );
   const [callState, setCallState] = useState(null);
   const [callRemoteUser, setCallRemoteUser] = useState(null);
   const [isVideoCall, setIsVideoCall] = useState(false);
@@ -200,6 +219,25 @@ export default function App() {
   const [musicRoomId, setMusicRoomId] = useState(null);
   const [musicPeer, setMusicPeer] = useState(null);
   const [incomingMusicInvite, setIncomingMusicInvite] = useState(null);
+
+  useEffect(() => {
+    requestJson(
+      `${API_URL}/health`,
+      {},
+      { context: 'health', timeoutMs: 4000, silent: true }
+    ).catch(() => {});
+  }, []);
+
+  const reportAppError = (context, error, retry) => {
+    if (!error?.status && !['NETWORK', 'TIMEOUT'].includes(error?.code)) {
+      logClientError(context, error);
+    }
+    setAppError({
+      context,
+      message: getErrorMessage(error, context),
+      retry,
+    });
+  };
 
   const ensurePeerReady = async () => {
     if (!peerInstanceRef.current && peerInitializationRef.current) {
@@ -338,21 +376,37 @@ export default function App() {
       watchMediaCall(call, mediaCall);
       setPeerConnection(mediaCall.peerConnection);
     } catch (error) {
-      console.warn('Could not start call media:', error);
+      if (callRef.current === call) {
+        reportAppError('call', error, () => beginMediaAttempt(call, attempt));
+      }
     }
   };
 
   useEffect(() => {
     if (!currentUser) return;
 
-    fetch(`${API_URL}/api/conversations/${currentUser.id}`)
-      .then((res) => res.json())
-      .then((data) => {
+    const controller = new AbortController();
+    const loadConversations = () =>
+      requestJson(
+        `${API_URL}/api/conversations/${currentUser.id}`,
+        { signal: controller.signal },
+        { context: 'api' }
+      ).then((data) => {
         if (Array.isArray(data)) {
           setContacts(data);
         }
-      })
-      .catch((err) => console.error('Failed to load conversations:', err));
+      });
+
+    loadConversations().catch((error) => {
+      if (!controller.signal.aborted) {
+        reportAppError('api', error, () => {
+          loadConversations().catch((retryError) =>
+            reportAppError('api', retryError, null)
+          );
+        });
+      }
+    });
+    return () => controller.abort();
   }, [currentUser]);
 
   useEffect(() => {
@@ -384,11 +438,20 @@ export default function App() {
       }
     };
     const handleConnect = () => {
+      setAppError((current) => current?.context === 'realtime' ? null : current);
       registerPeer();
       socket.emit('get-online-users');
     };
-    const handleDisconnect = () => {
+    const handleDisconnect = (reason) => {
       if (callRef.current) cleanupCall(false);
+      reportAppError(
+        'realtime',
+        new Error(reason || 'Realtime connection interrupted'),
+        () => socket.connect()
+      );
+    };
+    const handleConnectError = (error) => {
+      reportAppError('realtime', error, () => socket.connect());
     };
     const initializePeer = async () => {
       const iceServers = await getIceServers();
@@ -404,7 +467,7 @@ export default function App() {
       peerInstanceRef.current = peer;
       peer.on('open', registerPeer);
       peer.on('disconnected', registerPeer);
-      peer.on('error', (error) => console.warn('Call signaling:', error));
+      peer.on('error', (error) => logClientError('peer-signaling', error));
       peer.on('call', (incomingCall) => {
         const call = callRef.current;
         const stream = localStreamRef.current;
@@ -434,6 +497,7 @@ export default function App() {
     socket.on('user-online', handleUserOnline);
     socket.on('user-offline', handleUserOffline);
     socket.on('connect', handleConnect);
+    socket.on('connect_error', handleConnectError);
 
     socket.on('disconnect', handleDisconnect);
 
@@ -502,18 +566,30 @@ export default function App() {
     socket.on('call:unavailable', ({ callId, reason }) => {
       if (callRef.current?.id !== callId) return;
       cleanupCall(false);
-      alert(reason || 'User is unavailable');
+      reportAppError(
+        'call',
+        new Error(reason || 'User is unavailable'),
+        () => callRetryRef.current?.(withVideo)
+      );
     });
 
     socket.on('music:invited', ({ host, roomId }) => {
       setIncomingMusicInvite({ host, roomId });
     });
+    const handleMusicUnavailable = ({ reason }) => {
+      reportAppError(
+        'music',
+        new Error(reason || 'Music room unavailable'),
+        () => musicRetryRef.current?.()
+      );
+    };
+    socket.on('music:unavailable', handleMusicUnavailable);
 
     const peerInitialization = initializePeer();
     peerInitializationRef.current = peerInitialization;
     peerInitialization.catch((error) => {
       if (!cancelled) {
-        console.error('Could not initialize the call service:', error);
+        logClientError('peer-initialization', error);
       }
     });
     socket.connect();
@@ -525,6 +601,7 @@ export default function App() {
       socket.off('user-online', handleUserOnline);
       socket.off('user-offline', handleUserOffline);
       socket.off('connect', handleConnect);
+      socket.off('connect_error', handleConnectError);
       socket.off('disconnect', handleDisconnect);
       socket.off('dm:incoming_contact');
       socket.off('dm:receive');
@@ -534,6 +611,7 @@ export default function App() {
       socket.off('call:ended');
       socket.off('call:unavailable');
       socket.off('music:invited');
+      socket.off('music:unavailable', handleMusicUnavailable);
       cleanupCall(false);
       if (peerInitializationRef.current === peerInitialization) {
         peerInitializationRef.current = null;
@@ -563,9 +641,10 @@ export default function App() {
   };
 
   const handleStartCall = async (withVideo) => {
+    callRetryRef.current = (retryVideo = withVideo) => handleStartCall(retryVideo);
     if (!activePeer || callRef.current) return;
     clearTimeout(exitTimerRef.current);
-    const call = { id: crypto.randomUUID(), phase: 'preparing' };
+    const call = { id: crypto.randomUUID(), phase: 'preparing', isVideo: withVideo };
     callRef.current = call;
 
     try {
@@ -588,7 +667,7 @@ export default function App() {
     } catch (error) {
       if (callRef.current !== call) return;
       cleanupCall(false);
-      alert(error.message || 'Could not start the call.');
+      reportAppError('call', error, () => handleStartCall(withVideo));
     }
   };
 
@@ -608,8 +687,8 @@ export default function App() {
       });
     } catch (error) {
       if (callRef.current !== call) return;
-      handleRejectCall();
-      alert(error.message || 'Could not accept the call.');
+      call.phase = 'incoming';
+      reportAppError('call', error, () => handleAcceptCall());
     }
   };
 
@@ -628,7 +707,16 @@ export default function App() {
   };
 
   const handleOpenMusicRoom = () => {
+    musicRetryRef.current = () => handleOpenMusicRoom();
     if (!activePeer) return;
+    if (!socket.connected) {
+      reportAppError(
+        'music',
+        new Error('Realtime connection unavailable'),
+        () => handleOpenMusicRoom()
+      );
+      return;
+    }
     const roomId = `lounge-${[currentUser.id, activePeer.id].sort().join('-')}`;
     setMusicPeer(activePeer);
     setMusicRoomId(roomId);
@@ -646,86 +734,192 @@ export default function App() {
     setIncomingMusicInvite(null);
   };
 
-  const handleAuthSubmit = async (e) => {
-    e.preventDefault();
+  const runAuthAction = async (action, context) => {
     setAuthError('');
+    setAuthRetry(null);
     setLoading(true);
-
-    const endpoint = authMode === 'login' ? '/api/auth/login' : '/api/auth/register';
+    setAuthStatus('Connecting...');
 
     try {
-      const res = await fetch(`${API_URL}${endpoint}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          username: usernameInput,
-          password: passwordInput,
-        }),
-      });
-      const data = await res.json();
-
-      if (!res.ok) {
-        setAuthError(data.error || 'Authentication failed');
-        return;
-      }
-
+      const data = await action();
       localStorage.setItem('sync_lounge_user', JSON.stringify(data));
       setCurrentUser(data);
       setUsernameInput('');
       setPasswordInput('');
-    } catch {
-      setAuthError('Cannot reach server. Make sure backend is running.');
+    } catch (error) {
+      setAuthError(getErrorMessage(error, context));
+      setAuthRetry(() => () => runAuthAction(action, context));
     } finally {
       setLoading(false);
+      setAuthStatus('');
     }
   };
 
-  const handleGuestLogin = async () => {
-    setAuthError('');
-    setLoading(true);
-    try {
-      const res = await fetch(`${API_URL}/api/auth/guest`, { method: 'POST' });
-      const data = await res.json();
-      if (!res.ok) {
-        setAuthError(data.error || 'Guest login failed');
-        return;
-      }
-      localStorage.setItem('sync_lounge_user', JSON.stringify(data));
-      setCurrentUser(data);
-    } catch {
-      setAuthError('Cannot reach server.');
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  const handleSearchUser = async (e) => {
-    e.preventDefault();
-    setSearchError('');
-    if (!searchHandle.trim()) return;
-
-    try {
-      const res = await fetch(
-        `${API_URL}/api/users/search?handle=${encodeURIComponent(searchHandle)}`
+  const submitAuth = (mode = authMode) => {
+    const credentials = { username: usernameInput, password: passwordInput };
+    const endpoint = mode === 'login' ? '/api/auth/login' : '/api/auth/register';
+    const action = () =>
+      requestJson(
+        `${API_URL}${endpoint}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(credentials),
+        },
+        {
+          context: 'auth',
+          timeoutMs: 12000,
+          onSlow: () => setAuthStatus('Waking server (Render cold start)...'),
+        }
       );
-      const data = await res.json();
-      if (!res.ok) {
-        setSearchError(data.error || 'User not found');
-        return;
-      }
-      if (data.id === currentUser.id) {
-        setSearchError("That's your own account!");
+    return runAuthAction(action, 'auth');
+  };
+
+  const handleAuthSubmit = (event) => {
+    event.preventDefault();
+    return submitAuth(authMode);
+  };
+
+  const handleGuestLogin = () => {
+    const action = () =>
+      requestJson(
+        `${API_URL}/api/auth/guest`,
+        { method: 'POST' },
+        {
+          context: 'guest',
+          timeoutMs: 12000,
+          onSlow: () => setAuthStatus('Waking server (Render cold start)...'),
+        }
+      );
+    return runAuthAction(action, 'guest');
+  };
+
+  const openUserChat = (user) => {
+    setContacts((previous) =>
+      previous.some((contact) => contact.id === user.id)
+        ? previous
+        : [user, ...previous]
+    );
+    setActivePeer(user);
+    setSearchHandle('');
+    setSearchState({
+      status: 'idle',
+      query: '',
+      error: '',
+      user: null,
+      canRetry: false,
+      retryOnSuccess: false,
+    });
+  };
+
+  const performUserSearch = useCallback(async (queryValue, { signal, openOnSuccess = false } = {}) => {
+    const query = queryValue.trim();
+    if (!query) return;
+    setSearchState({
+      status: 'loading',
+      query,
+      error: '',
+      user: null,
+      canRetry: false,
+      retryOnSuccess: false,
+    });
+
+    try {
+      const user = await requestJson(
+        `${API_URL}/api/users/search?handle=${encodeURIComponent(query)}`,
+        { signal },
+        { context: 'search' }
+      );
+      if (signal?.aborted) return;
+      if (user.id === currentUser.id) {
+        setSearchState({
+          status: 'error',
+          query,
+          error: "That's your own account!",
+          user: null,
+          canRetry: false,
+          retryOnSuccess: false,
+        });
         return;
       }
 
-      if (!contacts.some((c) => c.id === data.id)) {
-        setContacts((prev) => [data, ...prev]);
+      if (openOnSuccess) {
+        openUserChat(user);
+      } else {
+        setSearchState({
+          status: 'found',
+          query,
+          error: '',
+          user,
+          canRetry: false,
+          retryOnSuccess: false,
+        });
       }
-      setActivePeer(data);
-      setSearchHandle('');
-    } catch {
-      setSearchError('Server unreachable');
+    } catch (error) {
+      if (signal?.aborted || error?.name === 'AbortError') return;
+      const notFound = error.status === 404;
+      setSearchState({
+        status: notFound ? 'notFound' : 'error',
+        query,
+        error: notFound
+          ? `No users found matching '${query}'`
+          : getErrorMessage(error, 'search'),
+        user: null,
+        canRetry: true,
+        retryOnSuccess: openOnSuccess,
+      });
     }
+  }, [currentUser?.id]);
+
+  useEffect(() => {
+    const query = searchHandle.trim();
+    if (query.length < 3) {
+      return undefined;
+    }
+
+    const controller = new AbortController();
+    searchControllerRef.current = controller;
+    const timer = setTimeout(
+      () => performUserSearch(query, { signal: controller.signal }),
+      300
+    );
+    searchDebounceRef.current = timer;
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+      if (searchControllerRef.current === controller) {
+        searchControllerRef.current = null;
+      }
+      if (searchDebounceRef.current === timer) {
+        searchDebounceRef.current = null;
+      }
+    };
+  }, [searchHandle, performUserSearch]);
+
+  const handleSearchUser = (event) => {
+    event.preventDefault();
+    const query = searchHandle.trim();
+    if (!query) return;
+    if (query.length < 3) {
+      setSearchState({
+        status: 'error',
+        query,
+        error: 'Enter at least 3 characters to search.',
+        user: null,
+        canRetry: false,
+        retryOnSuccess: false,
+      });
+      return;
+    }
+    if (searchState.status === 'found' && searchState.query === query) {
+      openUserChat(searchState.user);
+      return;
+    }
+    clearTimeout(searchDebounceRef.current);
+    searchDebounceRef.current = null;
+    searchControllerRef.current?.abort();
+    searchControllerRef.current = null;
+    performUserSearch(query, { openOnSuccess: true });
   };
 
   const handleUpdateUser = (updatedUser) => {
@@ -772,6 +966,7 @@ export default function App() {
               onClick={() => {
                 setAuthMode('login');
                 setAuthError('');
+                setAuthRetry(null);
               }}
               className={`py-2 text-xs font-semibold rounded-lg transition cursor-pointer ${
                 authMode === 'login'
@@ -786,6 +981,7 @@ export default function App() {
               onClick={() => {
                 setAuthMode('register');
                 setAuthError('');
+                setAuthRetry(null);
               }}
               className={`py-2 text-xs font-semibold rounded-lg transition cursor-pointer ${
                 authMode === 'register'
@@ -798,8 +994,20 @@ export default function App() {
           </div>
 
           {authError && (
-            <div className="mb-4 px-3.5 py-2.5 rounded-xl bg-red-500/10 border border-red-500/20 text-red-400 text-xs">
-              {authError}
+            <div
+              role="alert"
+              className="mb-4 px-3.5 py-2.5 rounded-xl bg-red-500/10 border border-red-500/20 text-red-400 text-xs"
+            >
+              <p>{authError}</p>
+              {authRetry && (
+                <button
+                  type="button"
+                  onClick={authRetry}
+                  className="mt-2 underline underline-offset-2 font-semibold"
+                >
+                  Retry
+                </button>
+              )}
             </div>
           )}
 
@@ -843,14 +1051,23 @@ export default function App() {
             <button
               type="submit"
               disabled={loading || !usernameInput.trim() || !passwordInput}
+              aria-busy={loading}
+              aria-describedby="auth-action-help"
               className="w-full bg-emerald-500 hover:bg-emerald-400 disabled:opacity-40 text-zinc-950 font-semibold py-3 rounded-xl transition cursor-pointer"
             >
               {loading
-                ? 'Please wait...'
+                ? authStatus
                 : authMode === 'login'
                 ? 'Log In to Account'
                 : 'Create Unique ID'}
             </button>
+            <p id="auth-action-help" className="min-h-4 text-xs text-zinc-500" aria-live="polite">
+              {loading
+                ? authStatus
+                : !usernameInput.trim() || !passwordInput
+                ? 'Enter a username and password to continue.'
+                : ''}
+            </p>
           </form>
 
           <div className="relative flex py-4 items-center">
@@ -862,11 +1079,16 @@ export default function App() {
           <button
             type="button"
             disabled={loading}
+            aria-busy={loading}
+            aria-describedby="guest-action-help"
             onClick={handleGuestLogin}
             className="w-full bg-zinc-800 hover:bg-zinc-700 text-zinc-200 font-medium py-3 rounded-xl transition cursor-pointer text-sm"
           >
-            Continue as Instant Guest
+            {loading ? authStatus : 'Continue as Instant Guest'}
           </button>
+          <p id="guest-action-help" className="mt-2 min-h-4 text-xs text-zinc-500" aria-live="polite">
+            {loading ? 'Please wait for the current request to finish.' : ''}
+          </p>
         </div>
       </div>
     );
@@ -888,6 +1110,32 @@ export default function App() {
           : 'bg-zinc-950 text-zinc-100'
       }`}
     >
+      {appError && (
+        <div
+          role="alert"
+          className="fixed top-3 left-1/2 z-[70] flex max-w-[calc(100vw-1.5rem)] -translate-x-1/2 items-center gap-3 rounded-xl border border-red-500/30 bg-zinc-900 px-4 py-3 text-sm text-red-300 shadow-xl"
+        >
+          <span>{appError.message}</span>
+          {appError.retry && (
+            <button
+              type="button"
+              onClick={appError.retry}
+              className="shrink-0 font-semibold underline underline-offset-2"
+            >
+              Retry
+            </button>
+          )}
+          <button
+            type="button"
+            aria-label="Dismiss error"
+            title="Dismiss error"
+            onClick={() => setAppError(null)}
+            className="shrink-0 rounded px-1 text-zinc-300 hover:text-white"
+          >
+            ×
+          </button>
+        </div>
+      )}
       <aside
         className={`w-full md:w-80 shrink-0 min-h-0 border-r flex flex-col transition-colors duration-200 ${
           activePeer ? 'hidden md:flex' : 'flex'
@@ -912,6 +1160,7 @@ export default function App() {
               <button
                 onClick={handleCopyMyId}
                 title="Copy Username"
+                aria-label={copiedId ? 'Username copied' : 'Copy username'}
                 className="p-1 text-zinc-400 hover:text-emerald-500 rounded transition cursor-pointer"
               >
                 {copiedId ? (
@@ -930,6 +1179,7 @@ export default function App() {
             <button
               onClick={() => setIsProfileOpen(true)}
               title="Profile & Settings"
+              aria-label="Settings"
               className={`p-2 text-zinc-400 hover:text-emerald-500 rounded-lg transition cursor-pointer ${
                 isLight ? 'hover:bg-zinc-100' : 'hover:bg-zinc-800'
               }`}
@@ -939,6 +1189,7 @@ export default function App() {
             <button
               onClick={handleLogout}
               title="Log Out"
+              aria-label="Log out"
               className={`p-2 text-zinc-400 hover:text-red-400 rounded-lg transition cursor-pointer ${
                 isLight ? 'hover:bg-zinc-100' : 'hover:bg-zinc-800'
               }`}
@@ -948,7 +1199,33 @@ export default function App() {
           </div>
         </div>
 
+        {showQuickStart && (
+          <section
+            aria-label="Quick start"
+            className="mx-3 mt-3 rounded-xl border border-emerald-500/20 bg-emerald-500/5 p-3 text-xs text-zinc-300"
+          >
+            <div className="mb-1 flex items-center justify-between gap-2">
+              <p className="font-semibold text-emerald-400">Quick start</p>
+              <button
+                type="button"
+                onClick={() => {
+                  localStorage.setItem(`sync_lounge_quickstart_dismissed_${userId}`, 'true');
+                  setQuickStartDismissedFor(userId);
+                }}
+                className="rounded px-1 text-zinc-400 underline underline-offset-2 hover:text-white"
+              >
+                Dismiss
+              </button>
+            </div>
+            <p>
+              Search a username to start a chat. Use the call buttons for voice or video,
+              or invite your contact to a synchronized music room.
+            </p>
+          </section>
+        )}
+
         <form
+          role="search"
           onSubmit={handleSearchUser}
           className={`p-3 border-b ${isLight ? 'border-zinc-200' : 'border-zinc-800'}`}
         >
@@ -957,8 +1234,23 @@ export default function App() {
             <input
               type="text"
               placeholder="Search username (e.g. sanjay)"
+              aria-label="Search users"
+              aria-describedby="search-status"
+              aria-busy={searchState.status === 'loading'}
               value={searchHandle}
-              onChange={(e) => setSearchHandle(e.target.value)}
+              onChange={(event) => {
+                const value = event.target.value;
+                const query = value.trim();
+                setSearchHandle(value);
+                setSearchState({
+                  status: query.length >= 3 ? 'debouncing' : 'idle',
+                  query,
+                  error: '',
+                  user: null,
+                  canRetry: false,
+                  retryOnSuccess: false,
+                });
+              }}
               className={`w-full border rounded-xl pl-9 pr-3 py-2 text-sm focus:outline-none focus:border-emerald-500 ${
                 isLight
                   ? 'bg-zinc-100 border-zinc-200 text-zinc-900'
@@ -966,17 +1258,60 @@ export default function App() {
               }`}
             />
           </div>
-          {searchError && (
-            <p className="text-xs text-red-400 mt-1.5 px-1">{searchError}</p>
-          )}
+          <div id="search-status" className="mt-2 px-1 text-xs" aria-live="polite">
+            {searchHandle.trim().length > 0 && searchHandle.trim().length < 3 && (
+              <p className="text-zinc-500">Enter at least 3 characters to search.</p>
+            )}
+            {searchState.status === 'loading' && (
+              <p className="flex items-center gap-2 text-zinc-400">
+                <LoaderCircle aria-hidden="true" className="h-3.5 w-3.5 animate-spin" />
+                Searching users...
+              </p>
+            )}
+            {searchState.status === 'debouncing' && (
+              <p className="text-zinc-500">Preparing search...</p>
+            )}
+            {searchState.status === 'notFound' && (
+              <p role="status" className="text-zinc-400">{searchState.error}</p>
+            )}
+            {searchState.status === 'error' && (
+              <div role="alert" className="text-red-400">
+                <p>{searchState.error}</p>
+                {searchState.canRetry && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      performUserSearch(searchState.query, {
+                        openOnSuccess: searchState.retryOnSuccess,
+                      })
+                    }
+                    className="mt-1 font-semibold underline underline-offset-2"
+                  >
+                    Retry
+                  </button>
+                )}
+              </div>
+            )}
+            {searchState.status === 'found' && searchState.user && (
+              <button
+                type="button"
+                onClick={() => openUserChat(searchState.user)}
+                className="text-emerald-500 hover:underline"
+              >
+                Open chat with {searchState.user.username}
+              </button>
+            )}
+          </div>
         </form>
 
         <div className="flex-1 overflow-y-auto p-2 space-y-1">
           {contacts.length === 0 ? (
-            <div className="text-center text-zinc-500 text-xs mt-10 px-4">
-              <UserPlus className="w-6 h-6 mx-auto mb-2 opacity-50" />
-              Search someone&apos;s unique username above to start a chat.
-            </div>
+            searchState.status === 'notFound' ? null : (
+              <div className="text-center text-zinc-500 text-xs mt-10 px-4">
+                <UserPlus className="w-6 h-6 mx-auto mb-2 opacity-50" />
+                Search someone&apos;s unique username above to start a chat.
+              </div>
+            )
           ) : (
             contacts.map((person) => {
               const isOnline = isUserOnline(person.id);
@@ -1057,9 +1392,32 @@ export default function App() {
           />
         ) : (
           <div className="flex-1 flex items-center justify-center">
-            <p className="text-zinc-500 text-sm">
-              Select or search a username on the left to open a chat.
-            </p>
+            {searchState.status === 'notFound' ? (
+              <p role="status" className="px-4 text-center text-zinc-400 text-sm">
+                No users found matching &apos;{searchState.query}&apos;
+              </p>
+            ) : searchState.status === 'error' ? (
+              <div role="alert" className="px-4 text-center text-red-400 text-sm">
+                <p>{searchState.error}</p>
+                {searchState.canRetry && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      performUserSearch(searchState.query, {
+                        openOnSuccess: searchState.retryOnSuccess,
+                      })
+                    }
+                    className="mt-2 font-semibold underline underline-offset-2"
+                  >
+                    Retry
+                  </button>
+                )}
+              </div>
+            ) : (
+              <p className="text-zinc-500 text-sm">
+                Select or search a username on the left to open a chat.
+              </p>
+            )}
           </div>
         )}
       </main>

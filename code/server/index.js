@@ -41,26 +41,28 @@ const io = new Server(server, {
 });
 
 app.use(cors(corsOptions));
-app.use('/peerjs', ExpressPeerServer(server, {
-  proxied: true,
-  createWebSocketServer: ({ path }) => {
-    const broker = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024 });
-    server.on('upgrade', (request, connection, head) => {
-      // Socket.IO handles upgrades on its own path.
-      if (request.url?.split('?')[0] !== path) return;
-      corsOptions.origin(request.headers.origin, (error) => {
-        if (error) {
-          connection.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
-          return;
-        }
-        broker.handleUpgrade(request, connection, head, (client) => {
-          broker.emit('connection', client, request);
+if (process.env.NODE_ENV !== 'test') {
+  app.use('/peerjs', ExpressPeerServer(server, {
+    proxied: true,
+    createWebSocketServer: ({ path }) => {
+      const broker = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024 });
+      server.on('upgrade', (request, connection, head) => {
+        // Socket.IO handles upgrades on its own path.
+        if (request.url?.split('?')[0] !== path) return;
+        corsOptions.origin(request.headers.origin, (error) => {
+          if (error) {
+            connection.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+            return;
+          }
+          broker.handleUpgrade(request, connection, head, (client) => {
+            broker.emit('connection', client, request);
+          });
         });
       });
-    });
-    return broker;
-  },
-}));
+      return broker;
+    },
+  }));
+}
 app.use(express.json({ limit: '100kb' }));
 
 const FALLBACK_ICE_SERVERS = [
@@ -114,7 +116,7 @@ app.get('/api/turn-credentials', async (_req, res) => {
       const iceServers = await fetchIceServers(url);
       return res.status(200).json({ iceServers });
     } catch (error) {
-      console.warn('TURN credentials provider failed:', error.message);
+      logServerError('turn-credentials-provider', error);
     }
   }
 
@@ -131,7 +133,9 @@ const authLimiter = rateLimit({
 
 const supabaseUrl = process.env.SUPABASE_URL;
 const supabaseKey = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_ANON_KEY;
-const supabase = createClient(supabaseUrl, supabaseKey);
+const supabase = createClient(supabaseUrl, supabaseKey, {
+  auth: { autoRefreshToken: process.env.NODE_ENV !== 'test' },
+});
 
 function legacySha256(password) {
   return crypto.createHash('sha256').update(password).digest('hex');
@@ -151,6 +155,36 @@ async function verifyPassword(password, storedHash) {
 
 function generateTagCode() {
   return Math.floor(1000 + Math.random() * 9000).toString();
+}
+
+function sanitizeErrorMessage(message) {
+  return String(message || 'Unknown error')
+    .replace(/https?:\/\/\S+/gi, '[redacted-url]')
+    .replace(/\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi, '[redacted-email]')
+    .replace(/\b[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\b/gi, '[redacted-id]')
+    .replace(/\((?:username|user|email)\)\s*=\s*\([^)]*\)/gi, '([redacted-user-value])')
+    .replace(/\b(password|token|secret|credential|api[_-]?key)\s*[:=]\s*[^,\s]+/gi, '$1=[redacted]')
+    .replace(/\b(username|user)\s*[:=]\s*[^,\s]+/gi, '$1=[redacted]')
+    .slice(0, 200);
+}
+
+function logServerError(context, error) {
+  const err = { message: sanitizeErrorMessage(error?.message) };
+  console.error('[SyncLounge]', context, err.message);
+}
+
+function sendInternalError(res, context, error) {
+  logServerError(context, error);
+  if (!res.headersSent) {
+    res.status(500).json({ error: 'The server could not complete the request.' });
+  }
+}
+
+function isValidId(value) {
+  return typeof value === 'string' &&
+    value.length > 0 &&
+    value.length <= 128 &&
+    /^[a-zA-Z0-9_-]+$/.test(value);
 }
 
 // Track every active socket for each normalized user ID.
@@ -202,14 +236,15 @@ app.get('/health', (_req, res) => {
 
 app.post('/api/auth/register', authLimiter, async (req, res) => {
   try {
-    const { username, password } = req.body;
-    const cleanName = (username || '').trim();
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const { username, password } = body;
+    const cleanName = typeof username === 'string' ? username.trim() : '';
 
     if (cleanName.length < 3 || cleanName.length > 20) {
       return res.status(400).json({ error: 'Username must be 3–20 characters.' });
     }
-    if (!password || password.length < 6) {
-      return res.status(400).json({ error: 'Password must be at least 6 characters.' });
+    if (typeof password !== 'string' || password.length < 6 || password.length > 128) {
+      return res.status(400).json({ error: 'Password must be 6–128 characters.' });
     }
 
     const { data: existing } = await supabase
@@ -243,14 +278,19 @@ app.post('/api/auth/register', authLimiter, async (req, res) => {
     if (error) throw error;
     res.status(201).json(created);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    sendInternalError(res, 'auth-register', err);
   }
 });
 
 app.post('/api/auth/login', authLimiter, async (req, res) => {
   try {
-    const { username, password } = req.body;
-    const cleanName = (username || '').trim();
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const { username, password } = body;
+    const cleanName = typeof username === 'string' ? username.trim() : '';
+    if (!cleanName || cleanName.length > 20 || typeof password !== 'string' ||
+        password.length === 0 || password.length > 128) {
+      return res.status(400).json({ error: 'Enter a valid username and password.' });
+    }
 
     const { data: user, error } = await supabase
       .from('users')
@@ -277,7 +317,7 @@ app.post('/api/auth/login', authLimiter, async (req, res) => {
     const { password_hash, ...safeUser } = user;
     res.json(safeUser);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    sendInternalError(res, 'auth-login', err);
   }
 });
 
@@ -303,14 +343,16 @@ app.post('/api/auth/guest', authLimiter, async (req, res) => {
     if (error) throw error;
     res.status(201).json(created);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    sendInternalError(res, 'auth-guest', err);
   }
 });
 
 app.get('/api/users/search', async (req, res) => {
   try {
-    const handle = (req.query.handle || '').trim();
-    if (!handle) return res.status(400).json({ error: 'Search query required' });
+    const handle = typeof req.query.handle === 'string' ? req.query.handle.trim() : '';
+    if (handle.length < 3 || handle.length > 64) {
+      return res.status(400).json({ error: 'Search must be 3–64 characters.' });
+    }
 
     const baseName = handle.split('#')[0];
 
@@ -325,18 +367,27 @@ app.get('/api/users/search', async (req, res) => {
 
     res.json(user);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    sendInternalError(res, 'user-search', err);
   }
 });
 
 app.patch('/api/users/:id/profile', async (req, res) => {
   try {
     const { id } = req.params;
-    const { username, bio, theme } = req.body;
-    const cleanName = (username || '').trim();
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const { username, bio, theme } = body;
+    const cleanName = typeof username === 'string' ? username.trim() : '';
 
+    if (!isValidId(id)) {
+      return res.status(400).json({ error: 'Invalid user ID.' });
+    }
     if (cleanName.length < 3 || cleanName.length > 20) {
       return res.status(400).json({ error: 'Username must be 3–20 characters.' });
+    }
+    if ((bio !== undefined && typeof bio !== 'string') ||
+        (typeof bio === 'string' && bio.length > 160) ||
+        (theme !== undefined && !['dark', 'light', 'midnight'].includes(theme))) {
+      return res.status(400).json({ error: 'Invalid profile details.' });
     }
 
     const { data: duplicate } = await supabase
@@ -371,17 +422,22 @@ app.patch('/api/users/:id/profile', async (req, res) => {
     if (error) throw error;
     res.json(updated);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    sendInternalError(res, 'profile-update', err);
   }
 });
 
 app.patch('/api/users/:id/password', async (req, res) => {
   try {
     const { id } = req.params;
-    const { currentPassword, newPassword } = req.body;
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const { currentPassword, newPassword } = body;
 
-    if (!newPassword || newPassword.length < 6) {
-      return res.status(400).json({ error: 'New password must be at least 6 characters.' });
+    if (!isValidId(id)) {
+      return res.status(400).json({ error: 'Invalid user ID.' });
+    }
+    if (typeof newPassword !== 'string' || newPassword.length < 6 || newPassword.length > 128 ||
+        (currentPassword !== undefined && typeof currentPassword !== 'string')) {
+      return res.status(400).json({ error: 'New password must be 6–128 characters.' });
     }
 
     const { data: user, error: fetchErr } = await supabase
@@ -411,7 +467,7 @@ app.patch('/api/users/:id/password', async (req, res) => {
     if (error) throw error;
     res.json({ success: true });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    sendInternalError(res, 'password-update', err);
   }
 });
 
@@ -420,6 +476,9 @@ app.patch('/api/users/:id/password', async (req, res) => {
 app.get('/api/messages/:userId/:peerId', async (req, res) => {
   try {
     const { userId, peerId } = req.params;
+    if (!isValidId(userId) || !isValidId(peerId)) {
+      return res.status(400).json({ error: 'Invalid user ID.' });
+    }
     const { data, error } = await supabase
       .from('messages')
       .select('*')
@@ -431,13 +490,16 @@ app.get('/api/messages/:userId/:peerId', async (req, res) => {
     if (error) throw error;
     res.json(data || []);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    sendInternalError(res, 'message-history', err);
   }
 });
 
 app.get('/api/conversations/:userId', async (req, res) => {
   try {
     const { userId } = req.params;
+    if (!isValidId(userId)) {
+      return res.status(400).json({ error: 'Invalid user ID.' });
+    }
     const { data: msgs, error } = await supabase
       .from('messages')
       .select('sender_id, receiver_id, content, created_at')
@@ -473,7 +535,7 @@ app.get('/api/conversations/:userId', async (req, res) => {
 
     res.json(ordered);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    sendInternalError(res, 'conversation-list', err);
   }
 });
 
@@ -513,10 +575,18 @@ io.on('connection', (socket) => {
   });
 
   // 1-on-1 Direct Messages
-  socket.on('dm:send', async ({ senderId, receiverId, content }) => {
+  socket.on('dm:send', async (payload = {}, acknowledge) => {
+    const acknowledgeRequest = typeof acknowledge === 'function' ? acknowledge : () => {};
+    const { senderId, receiverId, content } = payload || {};
+    if (!socket.userId || String(senderId).toLowerCase() !== socket.userId ||
+        !isValidId(receiverId) || String(receiverId).toLowerCase() === socket.userId ||
+        typeof content !== 'string' || !content.trim() || content.length > 1000) {
+      acknowledgeRequest({ error: 'Invalid message request.' });
+      return;
+    }
+
     try {
-      const cleanContent = (content || '').trim();
-      if (!cleanContent || cleanContent.length > 1000) return;
+      const cleanContent = content.trim();
 
       const { data: savedMsg, error } = await supabase
         .from('messages')
@@ -545,12 +615,16 @@ io.on('connection', (socket) => {
           });
         }
       }
-    } catch (err) {
-      console.error('dm:send error:', err.message);
+      acknowledgeRequest({ ok: true });
+    } catch (error) {
+      logServerError('message-send', error);
+      acknowledgeRequest({ error: 'Message could not be sent.' });
     }
   });
 
-  socket.on('dm:typing', ({ senderId, receiverId, isTyping }) => {
+  socket.on('dm:typing', ({ senderId, receiverId, isTyping } = {}) => {
+    if (!socket.userId || String(senderId).toLowerCase() !== socket.userId ||
+        !isValidId(receiverId) || typeof isTyping !== 'boolean') return;
     const receiverSocketId = getUserSocketId(receiverId);
     if (receiverSocketId) {
       io.to(receiverSocketId).emit('dm:typing', { senderId, isTyping });
@@ -560,7 +634,10 @@ io.on('connection', (socket) => {
   // Bind each call to the two sockets that actually own its media peers.
   socket.on('call:initiate', ({ callId, caller, receiverId, isVideo } = {}) => {
     const unavailable = (reason) => socket.emit('call:unavailable', { callId, reason });
-    if (!callId || !socket.userId || !socket.data.peerId ||
+    if (typeof callId !== 'string' || callId.length > 128 ||
+        !isValidId(receiverId) || typeof isVideo !== 'boolean' ||
+        typeof caller?.username !== 'string' || caller.username.length > 32 ||
+        !socket.userId || !socket.data.peerId ||
         String(caller?.id).toLowerCase() !== socket.userId) {
       return unavailable('Call service is still connecting.');
     }
@@ -584,7 +661,9 @@ io.on('connection', (socket) => {
 
   socket.on('call:accepted', ({ callId, to, peerId } = {}) => {
     const call = socket.data.call;
-    if (!call || call.id !== callId || call.callee !== socket || call.accepted ||
+    if (typeof callId !== 'string' || !isValidId(to) ||
+        typeof peerId !== 'string' || peerId.length > 128 ||
+        !call || call.id !== callId || call.callee !== socket || call.accepted ||
         call.caller.userId !== String(to).toLowerCase()) return;
 
     if (!peerId || socket.data.peerId !== peerId || call.caller.data.peerId !== call.callerPeerId) {
@@ -599,6 +678,7 @@ io.on('connection', (socket) => {
   });
 
   socket.on('call:reject', ({ callId } = {}) => {
+    if (typeof callId !== 'string' || callId.length > 128) return;
     const call = socket.data.call;
     if (call?.id === callId && call.callee === socket && !call.accepted) {
       finishCall(call, socket, 'call:rejected');
@@ -606,12 +686,20 @@ io.on('connection', (socket) => {
   });
 
   socket.on('call:end', ({ callId } = {}) => {
+    if (typeof callId !== 'string' || callId.length > 128) return;
     const call = socket.data.call;
     if (call?.id === callId) finishCall(call, socket, 'call:ended');
   });
 
   // Synchronized Music Room Signaling & Playback Sync
-  socket.on('music:invite', ({ host, receiverId, roomId }) => {
+  socket.on('music:invite', ({ host, receiverId, roomId } = {}) => {
+    if (!socket.userId || String(host?.id).toLowerCase() !== socket.userId ||
+        typeof host?.username !== 'string' || host.username.length > 32 ||
+        !isValidId(receiverId) || typeof roomId !== 'string' ||
+        !/^[a-zA-Z0-9_-]{1,128}$/.test(roomId)) {
+      socket.emit('music:unavailable', { reason: 'Invalid music room request.' });
+      return;
+    }
     const receiverSocketId = getUserSocketId(receiverId);
     if (!receiverSocketId) {
       socket.emit('music:unavailable', { reason: 'User is offline' });
@@ -620,16 +708,36 @@ io.on('connection', (socket) => {
     io.to(receiverSocketId).emit('music:invited', { host, roomId });
   });
 
-  socket.on('music:join', ({ roomId, user }) => {
-    socket.join(roomId);
-    socket.to(roomId).emit('music:peer_joined', { user });
+  socket.on('music:join', ({ roomId, user } = {}, acknowledge) => {
+    const acknowledgeRequest = typeof acknowledge === 'function' ? acknowledge : () => {};
+    if (!socket.userId || String(user?.id).toLowerCase() !== socket.userId ||
+        typeof user?.username !== 'string' || user.username.length > 32 ||
+        typeof roomId !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(roomId)) {
+      acknowledgeRequest({ error: 'Invalid music room request.' });
+      return;
+    }
+    try {
+      socket.join(roomId);
+      socket.to(roomId).emit('music:peer_joined', { user: { id: user.id, username: user.username } });
+      acknowledgeRequest({ ok: true });
+    } catch (error) {
+      logServerError('music-join', error);
+      acknowledgeRequest({ error: 'Music room could not be joined.' });
+    }
   });
 
-  socket.on('music:queue_add', ({ roomId, track }) => {
+  socket.on('music:queue_add', ({ roomId, track } = {}) => {
+    if (!socket.rooms.has(roomId) || !track || typeof track.id !== 'string' ||
+        typeof track.videoId !== 'string' || !/^[a-zA-Z0-9_-]{11}$/.test(track.videoId) ||
+        typeof track.title !== 'string' || track.title.length > 160) return;
     io.to(roomId).emit('music:queue_added', { track });
   });
 
-  socket.on('music:control', ({ roomId, action, currentTime, trackIndex }) => {
+  socket.on('music:control', ({ roomId, action, currentTime, trackIndex } = {}) => {
+    if (!socket.rooms.has(roomId) ||
+        !['play', 'pause', 'change_track'].includes(action) ||
+        (currentTime !== undefined && (!Number.isFinite(currentTime) || currentTime < 0)) ||
+        (trackIndex !== undefined && (!Number.isInteger(trackIndex) || trackIndex < 0))) return;
     socket.to(roomId).emit('music:control_sync', {
       action,
       currentTime,
@@ -637,7 +745,8 @@ io.on('connection', (socket) => {
     });
   });
 
-  socket.on('music:leave', ({ roomId }) => {
+  socket.on('music:leave', ({ roomId } = {}) => {
+    if (typeof roomId !== 'string' || !socket.rooms.has(roomId)) return;
     socket.leave(roomId);
     socket.to(roomId).emit('music:peer_left');
   });
@@ -648,7 +757,31 @@ io.on('connection', (socket) => {
   });
 });
 
-const PORT = process.env.PORT || 5000;
-server.listen(PORT, () => {
-  console.log(`Sync Lounge server running on port ${PORT}`);
+app.use((_req, res) => {
+  res.status(404).json({ error: 'Not found.' });
 });
+
+app.use((error, _req, res, _next) => {
+  if (res.headersSent) return;
+  const isInvalidJson = error?.type === 'entity.parse.failed';
+  const isTooLarge = error?.type === 'entity.too.large';
+  if (!isInvalidJson && !isTooLarge) {
+    logServerError('http-request', error);
+  }
+  res.status(isInvalidJson ? 400 : isTooLarge ? 413 : 500).json({
+    error: isInvalidJson
+      ? 'Request body must contain valid JSON.'
+      : isTooLarge
+      ? 'Request body is too large.'
+      : 'The server could not complete the request.',
+  });
+});
+
+const PORT = process.env.PORT || 5000;
+if (process.env.NODE_ENV !== 'test') {
+  server.listen(PORT, () => {
+    console.log(`Sync Lounge server running on port ${PORT}`);
+  });
+}
+
+export { app, io, server };

@@ -7,6 +7,7 @@ import {
   Video,
   VideoOff,
   Volume2,
+  VolumeX,
 } from 'lucide-react';
 
 export default function CallOverlay({
@@ -21,6 +22,7 @@ export default function CallOverlay({
   onEnd,
 }) {
   const [micMuted, setMicMuted] = useState(false);
+  const [speakerMuteState, setSpeakerMuteState] = useState({ stream: null, muted: false });
   const [camOff, setCamOff] = useState(!isVideo);
   const [seconds, setSeconds] = useState(0);
   const [iceConnectionState, setIceConnectionState] = useState('new');
@@ -29,10 +31,15 @@ export default function CallOverlay({
   const localVideoRef = useRef(null);
   const remoteAudioRef = useRef(null);
   const remoteVideoRef = useRef(null);
+  const speakerMuted = Boolean(
+    remoteStream &&
+    speakerMuteState.stream === remoteStream &&
+    speakerMuteState.muted
+  );
 
-  const playRemoteMedia = useCallback(async (element, stream) => {
+  const playRemoteMedia = useCallback(async (element, stream, muted = false) => {
     try {
-      element.muted = false;
+      element.muted = muted;
       element.volume = 1.0;
       await element.play();
       if (
@@ -69,11 +76,10 @@ export default function CallOverlay({
     const element = isVideo ? remoteVideoRef.current : remoteAudioRef.current;
     if (element && remoteStream) {
       if (element.srcObject !== remoteStream) element.srcObject = remoteStream;
-      element.muted = false;
       element.volume = 1.0;
-      playRemoteMedia(element, remoteStream);
+      playRemoteMedia(element, remoteStream, speakerMuted);
     }
-  }, [remoteStream, isVideo, callState, playRemoteMedia]);
+  }, [remoteStream, isVideo, callState, playRemoteMedia, speakerMuted]);
 
   useEffect(() => {
     if (!peerConnection) {
@@ -131,6 +137,14 @@ export default function CallOverlay({
       track.enabled = camOff;
     });
     setCamOff(!camOff);
+  };
+
+  const toggleSpeaker = () => {
+    const element = isVideo ? remoteVideoRef.current : remoteAudioRef.current;
+    if (!element) return;
+    const muted = !speakerMuted;
+    element.muted = muted;
+    setSpeakerMuteState({ stream: remoteStream, muted });
   };
 
   if (!callState || !remoteUser) return null;
@@ -192,7 +206,7 @@ export default function CallOverlay({
       }`}
     >
       {!isVideo && remoteStream && !isEnding && (
-        <audio ref={remoteAudioRef} autoPlay playsInline />
+        <audio ref={remoteAudioRef} autoPlay playsInline aria-label="Remote call audio" />
       )}
 
       <div className="text-center mt-2">
@@ -236,7 +250,7 @@ export default function CallOverlay({
               const element = isVideo
                 ? remoteVideoRef.current
                 : remoteAudioRef.current;
-              if (element) playRemoteMedia(element, remoteStream);
+              if (element) playRemoteMedia(element, remoteStream, speakerMuted);
             }}
           >
             Enable remote audio
@@ -312,8 +326,12 @@ export default function CallOverlay({
       <div className="flex items-center gap-4 mb-2">
         <button
           onClick={toggleMic}
-          disabled={isEnding}
-          title={micMuted ? 'Unmute Mic' : 'Mute Mic'}
+          disabled={isEnding || !localStream}
+          title={!localStream
+            ? 'Microphone control is unavailable until local media is ready'
+            : micMuted ? 'Unmute Mic' : 'Mute Mic'}
+          aria-label={micMuted ? 'Unmute microphone' : 'Mute microphone'}
+          aria-describedby="call-controls-help"
           className={`p-4 rounded-full transition-all duration-150 active:scale-90 cursor-pointer ${
             micMuted
               ? 'bg-red-500/20 text-red-400 border border-red-500/30'
@@ -323,11 +341,32 @@ export default function CallOverlay({
           {micMuted ? <MicOff className="w-5 h-5" /> : <Mic className="w-5 h-5" />}
         </button>
 
+        <button
+          onClick={toggleSpeaker}
+          disabled={isEnding || !remoteStream}
+          title={!remoteStream
+            ? 'Speaker control is available when remote media connects'
+            : speakerMuted ? 'Unmute Speaker' : 'Mute Speaker'}
+          aria-label={speakerMuted ? 'Unmute speaker' : 'Mute speaker'}
+          aria-describedby="call-controls-help"
+          className={`p-4 rounded-full transition-all duration-150 active:scale-90 cursor-pointer disabled:opacity-40 ${
+            speakerMuted
+              ? 'bg-red-500/20 text-red-400 border border-red-500/30'
+              : 'bg-zinc-800 hover:bg-zinc-700 text-zinc-100'
+          }`}
+        >
+          {speakerMuted ? <VolumeX className="w-5 h-5" /> : <Volume2 className="w-5 h-5" />}
+        </button>
+
         {isVideo && (
           <button
             onClick={toggleCam}
-            disabled={isEnding}
-            title={camOff ? 'Turn Camera On' : 'Turn Camera Off'}
+            disabled={isEnding || !localStream}
+            title={!localStream
+              ? 'Camera control is unavailable until local media is ready'
+              : camOff ? 'Turn Camera On' : 'Turn Camera Off'}
+            aria-label={camOff ? 'Turn camera on' : 'Turn camera off'}
+            aria-describedby="call-controls-help"
             className={`p-4 rounded-full transition-all duration-150 active:scale-90 cursor-pointer ${
               camOff
                 ? 'bg-red-500/20 text-red-400 border border-red-500/30'
@@ -342,11 +381,19 @@ export default function CallOverlay({
           onClick={onEnd}
           disabled={isEnding}
           title="End Call"
+          aria-label="Hang up call"
           className="p-4 rounded-full bg-red-500 hover:bg-red-400 text-white shadow-lg shadow-red-500/25 transition-all duration-150 active:scale-90 cursor-pointer"
         >
           <PhoneOff className="w-5 h-5" />
         </button>
       </div>
+      <p id="call-controls-help" className="text-center text-[11px] text-zinc-500">
+        {!localStream
+          ? 'Microphone and camera controls are disabled until local media is available.'
+          : !remoteStream
+          ? 'Speaker control is disabled until remote media connects.'
+          : ''}
+      </p>
     </div>
   );
 }

@@ -24,3 +24,7 @@ Render supplies `PORT` automatically. The server listens on `process.env.PORT` a
 The client requests ICE servers from the backend at runtime. Do not put TURN API keys or credentials in Vercel `VITE_*` variables, since Vite embeds those values in the browser bundle.
 
 The Vercel rewrite configuration serves the SPA entry point for client-side routes.
+
+## Verification
+
+From the repository root, run `npm --prefix code/client test` and `npm --prefix code/server test` for the UI and API smoke tests. Run `npm --prefix code/client run build` to verify the production frontend bundle.

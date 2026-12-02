@@ -1,5 +1,6 @@
 import { useState, useEffect, useRef } from 'react';
 import { ArrowLeft, Send, Phone, Video, Music, Radio } from 'lucide-react';
+import { getErrorMessage, requestJson } from '../lib/api';
 
 export default function ChatBox({
   currentUser,
@@ -15,16 +16,38 @@ export default function ChatBox({
   const [messages, setMessages] = useState([]);
   const [text, setText] = useState('');
   const [peerTyping, setPeerTyping] = useState(false);
+  const [historyError, setHistoryError] = useState(null);
+  const [sendError, setSendError] = useState('');
+  const [retryMessage, setRetryMessage] = useState('');
+  const [sending, setSending] = useState(false);
   const bottomRef = useRef(null);
   const typingTimeoutRef = useRef(null);
 
   useEffect(() => {
     if (!currentUser || !activePeer) return;
 
-    fetch(`${apiUrl}/api/messages/${currentUser.id}/${activePeer.id}`)
-      .then((res) => res.json())
-      .then((data) => setMessages(Array.isArray(data) ? data : []))
-      .catch((err) => console.error('History load failed:', err));
+    const controller = new AbortController();
+    const fetchHistory = (signal) =>
+      requestJson(
+        `${apiUrl}/api/messages/${currentUser.id}/${activePeer.id}`,
+        { signal },
+        { context: 'api' }
+      )
+        .then((data) => {
+          setMessages(Array.isArray(data) ? data : []);
+          setHistoryError(null);
+        })
+        .catch((error) => {
+          if (!signal?.aborted) {
+            setHistoryError({
+              peerId: activePeer.id,
+              message: getErrorMessage(error, 'api'),
+              retry: () => fetchHistory(),
+            });
+          }
+        });
+    fetchHistory(controller.signal);
+    return () => controller.abort();
   }, [currentUser, activePeer, apiUrl]);
 
   useEffect(() => {
@@ -78,23 +101,53 @@ export default function ChatBox({
     }, 1200);
   };
 
-  const handleSendMessage = (e) => {
-    e.preventDefault();
-    if (!text.trim()) return;
+  const sendMessage = (content) => {
+    const cleanContent = content.trim();
+    if (!cleanContent || sending) return;
+    setSendError('');
+    setSending(true);
 
-    socket.emit('dm:send', {
-      senderId: currentUser.id,
-      receiverId: activePeer.id,
-      content: text,
-    });
+    const failSend = (error) => {
+      logClientError('message-send', error);
+      setSendError(getErrorMessage(error, 'message'));
+      setRetryMessage(cleanContent);
+      setSending(false);
+    };
 
-    socket.emit('dm:typing', {
-      senderId: currentUser.id,
-      receiverId: activePeer.id,
-      isTyping: false,
-    });
+    if (!socket.connected) {
+      failSend(new Error('Realtime connection unavailable'));
+      return;
+    }
 
-    setText('');
+    socket.timeout(12000).emit(
+      'dm:send',
+      {
+        senderId: currentUser.id,
+        receiverId: activePeer.id,
+        content: cleanContent,
+      },
+      (timeoutError, response) => {
+        if (timeoutError || response?.error) {
+          failSend(timeoutError || new Error('Message was rejected'));
+          return;
+        }
+
+        setText((current) => current.trim() === cleanContent ? '' : current);
+        setSendError('');
+        setRetryMessage('');
+        setSending(false);
+        socket.emit('dm:typing', {
+          senderId: currentUser.id,
+          receiverId: activePeer.id,
+          isTyping: false,
+        });
+      }
+    );
+  };
+
+  const handleSendMessage = (event) => {
+    event.preventDefault();
+    sendMessage(text);
   };
 
   const isLight = activeTheme === 'light';
@@ -158,6 +211,8 @@ export default function ChatBox({
             onClick={() => onStartCall(false)}
             disabled={!isPeerOnline}
             title={isPeerOnline ? 'Start Voice Call' : 'User is offline'}
+            aria-label="Start voice call"
+            aria-describedby="peer-actions-help"
             className={`p-2.5 rounded-xl border transition cursor-pointer disabled:opacity-40 ${
               isLight
                 ? 'bg-zinc-100 hover:bg-zinc-200 text-zinc-700 border-zinc-200'
@@ -170,6 +225,8 @@ export default function ChatBox({
             onClick={() => onStartCall(true)}
             disabled={!isPeerOnline}
             title={isPeerOnline ? 'Start Video Call' : 'User is offline'}
+            aria-label="Start video call"
+            aria-describedby="peer-actions-help"
             className={`p-2.5 rounded-xl border transition cursor-pointer disabled:opacity-40 ${
               isLight
                 ? 'bg-zinc-100 hover:bg-zinc-200 text-zinc-700 border-zinc-200'
@@ -182,15 +239,36 @@ export default function ChatBox({
             onClick={onOpenMusicRoom}
             disabled={!isPeerOnline}
             title={isPeerOnline ? 'Start Synchronized Music Room' : 'User is offline'}
+            aria-label="Start synchronized music room"
+            aria-describedby="peer-actions-help"
             className="flex items-center gap-1.5 sm:gap-2 px-2.5 sm:px-3.5 py-2 rounded-xl bg-emerald-500/10 hover:bg-emerald-500/20 disabled:opacity-40 text-emerald-500 border border-emerald-500/20 text-xs font-medium transition cursor-pointer"
           >
             <Music className="w-4 h-4" />
             <span className="hidden sm:inline">Music Room</span>
           </button>
         </div>
+        <p id="peer-actions-help" className="w-full text-right text-[11px] text-zinc-500">
+          {isPeerOnline
+            ? 'Start a voice or video call, or open a synchronized music room.'
+            : 'Call and music room controls are disabled while this user is offline.'}
+        </p>
       </header>
 
       <div className="min-h-0 flex-1 overflow-y-auto p-4 sm:p-6 space-y-3">
+        {historyError?.peerId === activePeer.id && (
+          <div role="alert" className="rounded-lg bg-red-950/70 p-3 text-xs text-red-300">
+            <p>{historyError.message}</p>
+            {historyError.retry && (
+              <button
+                type="button"
+                onClick={historyError.retry}
+                className="mt-1 font-semibold underline underline-offset-2"
+              >
+                Retry
+              </button>
+            )}
+          </div>
+        )}
         {messages.length === 0 ? (
           <div className="h-full flex flex-col items-center justify-center text-zinc-500 text-xs">
             <Radio className="w-6 h-6 mb-2 opacity-40" />
@@ -224,17 +302,32 @@ export default function ChatBox({
 
       <form
         onSubmit={handleSendMessage}
-        className={`p-4 border-t flex items-center gap-3 ${
+        className={`relative p-4 border-t flex items-center gap-3 ${
           isLight
             ? 'bg-white border-zinc-200'
             : 'bg-zinc-900/40 border-zinc-800'
         }`}
       >
+        {sendError && (
+          <div role="alert" className="absolute bottom-20 left-4 right-4 z-10 rounded-lg bg-red-950/95 p-3 text-xs text-red-300 shadow-lg">
+            <p>{sendError}</p>
+            <button
+              type="button"
+              onClick={() => sendMessage(retryMessage)}
+              className="mt-1 font-semibold underline underline-offset-2"
+            >
+              Retry
+            </button>
+          </div>
+        )}
         <input
           type="text"
           placeholder={`Message ${activePeer.username}...`}
           value={text}
           onChange={handleInputChange}
+          aria-label={`Message ${activePeer.username}`}
+          aria-describedby="send-message-help"
+          disabled={sending}
           className={`flex-1 border rounded-xl px-4 py-3 text-sm focus:outline-none focus:border-emerald-500 ${
             isLight
               ? 'bg-zinc-100 border-zinc-200 text-zinc-900'
@@ -243,11 +336,18 @@ export default function ChatBox({
         />
         <button
           type="submit"
-          disabled={!text.trim()}
+          disabled={!text.trim() || sending}
+          aria-label="Send message"
+          title={!text.trim() ? 'Type a message to enable Send' : 'Send message'}
+          aria-busy={sending}
+          aria-describedby="send-message-help"
           className="p-3 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-40 text-zinc-950 transition cursor-pointer"
         >
           <Send className="w-4 h-4" />
         </button>
+        <span id="send-message-help" className="sr-only">
+          {!text.trim() ? 'Type a message to enable Send.' : 'Send this message to your contact.'}
+        </span>
       </form>
     </div>
   );
