@@ -24,25 +24,28 @@ const signalingUrl = new URL(API_URL, window.location.origin);
 const turnUrls = (import.meta.env.VITE_TURN_URL || '')
   .split(',')
   .map((url) => url.trim())
-  .filter((url) => /^turns?:[^/]+$/i.test(url));
+  .filter((url) => /^turns?:[^,\s]+$/i.test(url));
 const turnUsername = import.meta.env.VITE_TURN_USERNAME;
 const turnCredential = import.meta.env.VITE_TURN_CREDENTIAL;
 if ((import.meta.env.VITE_TURN_URL || turnUsername || turnCredential) &&
     !(turnUrls.length && turnUsername && turnCredential)) {
   console.warn('Set TURN URLs, username, and credential together to enable the configured relay.');
 }
-const relay = turnUrls.length && turnUsername && turnCredential
-  ? { urls: turnUrls, username: turnUsername, credential: turnCredential }
-  : {
-      urls: [
-        'turn:openrelay.metered.ca:80?transport=udp',
-        'turn:openrelay.metered.ca:80?transport=tcp',
-        'turn:openrelay.metered.ca:443?transport=tcp',
-        'turns:openrelay.metered.ca:443?transport=tcp',
-      ],
-      username: 'openrelayproject',
-      credential: 'openrelayproject',
-    };
+const relayServers = [
+  ...(turnUrls.length && turnUsername && turnCredential
+    ? [{ urls: turnUrls, username: turnUsername, credential: turnCredential }]
+    : []),
+  {
+    urls: [
+      'turn:openrelay.metered.ca:80?transport=udp',
+      'turn:openrelay.metered.ca:80?transport=tcp',
+      'turn:openrelay.metered.ca:443?transport=tcp',
+      'turns:openrelay.metered.ca:443?transport=tcp',
+    ],
+    username: 'openrelayproject',
+    credential: 'openrelayproject',
+  },
+];
 const PEER_CONFIG = {
   host: signalingUrl.hostname,
   port: Number(signalingUrl.port || (signalingUrl.protocol === 'https:' ? 443 : 80)),
@@ -51,13 +54,15 @@ const PEER_CONFIG = {
   config: {
     iceServers: [
       { urls: 'stun:stun.l.google.com:19302' },
+      { urls: 'stun:stun1.l.google.com:19302' },
+      { urls: 'stun:stun2.l.google.com:19302' },
       { urls: 'stun:global.stun.twilio.com:3478' },
-      relay,
+      ...relayServers,
     ],
+    iceCandidatePoolSize: 10,
   },
 };
 const MEDIA_RETRY_MS = 5000;
-const MEDIA_TIMEOUT_MS = 10000;
 
 const getCallStream = async (video) => {
   const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video });
@@ -66,6 +71,39 @@ const getCallStream = async (video) => {
 };
 
 const configuredPeerConnections = new WeakSet();
+
+const monitorIceConnection = (peerConnection) => {
+  if (!peerConnection) return () => {};
+
+  let restartAttempted = false;
+  const handleIceStateChange = () => {
+    if (
+      restartAttempted ||
+      !['disconnected', 'failed'].includes(peerConnection.iceConnectionState)
+    ) return;
+
+    restartAttempted = true;
+    if (typeof peerConnection.restartIce !== 'function') {
+      console.warn('ICE restart is not supported by this browser.');
+      return;
+    }
+
+    try {
+      peerConnection.restartIce();
+    } catch (error) {
+      console.warn('Could not restart the ICE connection:', error);
+    }
+  };
+
+  peerConnection.addEventListener('iceconnectionstatechange', handleIceStateChange);
+  handleIceStateChange();
+  return () => {
+    peerConnection.removeEventListener(
+      'iceconnectionstatechange',
+      handleIceStateChange
+    );
+  };
+};
 
 // PeerJS 1.5.5 can deliver ICE candidates before its remote SDP is installed.
 const configureMediaCall = (mediaCall) => {
@@ -143,9 +181,6 @@ export default function App() {
   const localStreamRef = useRef(null);
   const callRef = useRef(null);
   const exitTimerRef = useRef(null);
-  const [peerOpen, setPeerOpen] = useState(false);
-  const [remotePeerId, setRemotePeerId] = useState(null);
-  const [mediaTimedOut, setMediaTimedOut] = useState(false);
 
   const userId = currentUser?.id;
   const [callState, setCallState] = useState(null);
@@ -223,13 +258,10 @@ export default function App() {
     callRef.current = null;
     clearTimeout(exitTimerRef.current);
     clearTimeout(call?.retryTimer);
-    clearTimeout(call?.mediaTimer);
     closeMediaCall();
     localStreamRef.current?.getTracks().forEach((track) => track.stop());
     localStreamRef.current = null;
     setLocalStream(null);
-    setRemotePeerId(null);
-    setMediaTimedOut(false);
 
     if (animateExit && call?.phase !== 'incoming') {
       setCallState('ending');
@@ -246,6 +278,17 @@ export default function App() {
   const watchMediaCall = (call, mediaCall) => {
     activeMediaCallRef.current = mediaCall;
     configureMediaCall(mediaCall);
+    let monitoredPeerConnection = null;
+    let removeIceMonitor = () => {};
+    const attachIceMonitor = () => {
+      const currentPeerConnection = mediaCall.peerConnection;
+      if (currentPeerConnection && currentPeerConnection !== monitoredPeerConnection) {
+        removeIceMonitor();
+        monitoredPeerConnection = currentPeerConnection;
+        removeIceMonitor = monitorIceConnection(currentPeerConnection);
+      }
+    };
+    attachIceMonitor();
     call.hasRemoteTracks = false;
     mediaCall.on('stream', (stream) => {
       if (activeMediaCallRef.current !== mediaCall || !stream?.getTracks().length) return;
@@ -253,10 +296,12 @@ export default function App() {
       setRemoteStream(stream);
     });
     mediaCall.on('close', () => {
+      removeIceMonitor();
       if (activeMediaCallRef.current !== mediaCall) return;
       call.hasRemoteTracks = false;
       setRemoteStream(null);
     });
+    return attachIceMonitor;
   };
 
   const hasConnectedMedia = (call) => {
@@ -268,7 +313,7 @@ export default function App() {
     call.attempt = attempt;
     try {
       await ensurePeerReady();
-      if (callRef.current !== call || call.attempt !== attempt || call.mediaDeadlinePassed) return;
+      if (callRef.current !== call || call.attempt !== attempt) return;
       const peer = peerInstanceRef.current;
       const stream = localStreamRef.current;
       if (!peer?.open || !stream) return;
@@ -339,13 +384,9 @@ export default function App() {
 
     socket.on('disconnect', handleDisconnect);
     peer.on('open', () => {
-      setPeerOpen(true);
       registerPeer();
     });
-    peer.on('disconnected', () => {
-      setPeerOpen(false);
-      registerPeer();
-    });
+    peer.on('disconnected', registerPeer);
     peer.on('error', (error) => console.warn('Call signaling:', error));
 
     peer.on('call', (incomingCall) => {
@@ -361,8 +402,9 @@ export default function App() {
 
       call.attempt = attempt;
       closeMediaCall();
-      watchMediaCall(call, incomingCall);
+      const attachIceMonitor = watchMediaCall(call, incomingCall);
       incomingCall.answer(stream);
+      attachIceMonitor();
       setPeerConnection(incomingCall.peerConnection);
     });
 
@@ -397,7 +439,6 @@ export default function App() {
       clearTimeout(exitTimerRef.current);
       callRef.current = { id: callId, phase: 'incoming', remotePeerId: peerId };
       setCallRemoteUser(caller);
-      setRemotePeerId(peerId);
       setIsVideoCall(isVideo);
       setCallState('incoming');
     });
@@ -409,13 +450,7 @@ export default function App() {
 
       call.phase = 'connected';
       call.remotePeerId = peerId;
-      setRemotePeerId(peerId);
       setCallState('connected');
-
-      call.mediaTimer = setTimeout(() => {
-        call.mediaDeadlinePassed = true;
-        if (!hasConnectedMedia(call)) setMediaTimedOut(true);
-      }, MEDIA_TIMEOUT_MS);
 
       if (isCaller) {
         beginMediaAttempt(call, 1);
@@ -1005,9 +1040,6 @@ export default function App() {
         localStream={localStream}
         remoteStream={remoteStream}
         peerConnection={peerConnection}
-        peerOpen={peerOpen}
-        remotePeerId={remotePeerId}
-        mediaTimedOut={mediaTimedOut}
         onAccept={handleAcceptCall}
         onReject={handleRejectCall}
         onEnd={handleEndCall}
