@@ -1,4 +1,18 @@
 @import "tailwindcss";
+
+.app-viewport {
+  width: 100%;
+  height: 100vh;
+  height: 100dvh;
+  overflow-x: hidden;
+}
+
+.auth-viewport {
+  min-height: 100vh;
+  min-height: 100dvh;
+  overflow-x: hidden;
+}
+
 @keyframes slideInRight {
   from {
     opacity: 0;

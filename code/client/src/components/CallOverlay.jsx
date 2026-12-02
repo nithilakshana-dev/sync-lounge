@@ -35,15 +35,18 @@ export default function CallOverlay({
   useEffect(() => {
     if (localVideoRef.current && localStream) {
       localVideoRef.current.srcObject = localStream;
+      localVideoRef.current.play().catch(() => {});
     }
   }, [localStream, callState, camOff]);
 
   useEffect(() => {
     if (remoteVideoRef.current && remoteStream) {
       remoteVideoRef.current.srcObject = remoteStream;
+      remoteVideoRef.current.play().catch(() => {});
     }
     if (remoteAudioRef.current && remoteStream) {
       remoteAudioRef.current.srcObject = remoteStream;
+      remoteAudioRef.current.play().catch(() => {});
     }
   }, [remoteStream, callState]);
 
@@ -132,7 +135,7 @@ export default function CallOverlay({
         isEnding ? 'animate-modal-exit pointer-events-none' : 'animate-modal-enter'
       }`}
     >
-      <audio ref={remoteAudioRef} autoPlay playsInline />
+      <audio ref={remoteAudioRef} autoPlay playsInline muted={isVideo} />
 
       <div className="text-center mt-2">
         <h3 className="text-lg font-semibold text-zinc-100">

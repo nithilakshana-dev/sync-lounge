@@ -19,6 +19,68 @@ import MusicRoomModal from './components/MusicRoomModal';
 
 const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:5000';
 const socket = io(API_URL, { autoConnect: false });
+const PEER_CONFIG = {
+  config: {
+    iceServers: [
+      { urls: 'stun:stun.l.google.com:19302' },
+      { urls: 'stun:stun1.l.google.com:19302' },
+      {
+        urls: 'turn:openrelay.metered.ca:80',
+        username: 'openrelayproject',
+        credential: 'openrelayproject',
+      },
+      {
+        urls: 'turn:openrelay.metered.ca:443',
+        username: 'openrelayproject',
+        credential: 'openrelayproject',
+      },
+    ],
+  },
+};
+const configuredPeerConnections = new WeakSet();
+
+// PeerJS 1.5.5 can deliver ICE candidates before its remote SDP is installed.
+const configureMediaCall = (mediaCall) => {
+  const pendingCandidates = [];
+  const handleMessage = mediaCall.handleMessage.bind(mediaCall);
+  mediaCall.handleMessage = (message) => {
+    if (message.payload?.candidate && !mediaCall.peerConnection?.remoteDescription) {
+      pendingCandidates.push(message);
+      return;
+    }
+    handleMessage(message);
+  };
+
+  const negotiator = mediaCall._negotiator;
+  const handleSDP = negotiator.handleSDP.bind(negotiator);
+  negotiator.handleSDP = async (...args) => {
+    await handleSDP(...args);
+    if (!mediaCall.peerConnection?.remoteDescription) return;
+    pendingCandidates.splice(0).forEach(handleMessage);
+  };
+
+  const attachTrackFallback = () => {
+    const peerConnection = mediaCall.peerConnection;
+    if (!peerConnection || configuredPeerConnections.has(peerConnection)) return;
+    configuredPeerConnections.add(peerConnection);
+    peerConnection.addEventListener('track', (event) => {
+      if (event.streams[0] || !event.track) return;
+      const stream = mediaCall.remoteStream || new MediaStream([event.track]);
+      if (!stream.getTracks().includes(event.track)) {
+        stream.addTrack(event.track);
+      }
+      mediaCall.addStream(stream);
+    });
+  };
+
+  const answer = mediaCall.answer.bind(mediaCall);
+  mediaCall.answer = (...args) => {
+    const result = answer(...args);
+    attachTrackFallback();
+    return result;
+  };
+  attachTrackFallback();
+};
 
 export default function App() {
   const [currentUser, setCurrentUser] = useState(() => {
@@ -126,7 +188,7 @@ export default function App() {
     socket.connect();
     socket.emit('user:online', currentUser.id);
 
-    const peer = new Peer();
+    const peer = new Peer(undefined, PEER_CONFIG);
     peerInstanceRef.current = peer;
 
     peer.on('open', (id) => {
@@ -134,6 +196,7 @@ export default function App() {
     });
 
     peer.on('call', (incomingCall) => {
+      configureMediaCall(incomingCall);
       activeMediaCallRef.current = incomingCall;
 
       if (localStreamRef.current) {
@@ -188,6 +251,7 @@ export default function App() {
           receiverPeerId,
           localStreamRef.current
         );
+        configureMediaCall(mediaCall);
         activeMediaCallRef.current = mediaCall;
         mediaCall.on('stream', (stream) => {
           setRemoteStream(stream);
@@ -429,7 +493,7 @@ export default function App() {
 
   if (!currentUser) {
     return (
-      <div className="min-h-screen bg-zinc-950 text-zinc-100 flex items-center justify-center p-4">
+      <div className="auth-viewport min-h-screen bg-zinc-950 text-zinc-100 flex items-center justify-center p-4">
         <div className="w-full max-w-md bg-zinc-900 border border-zinc-800 rounded-2xl p-8 shadow-2xl">
           <div className="flex items-center gap-3 mb-2">
             <div className="p-2.5 bg-emerald-500/10 text-emerald-400 rounded-xl">
@@ -553,7 +617,7 @@ export default function App() {
 
   return (
     <div
-      className={`h-screen flex overflow-hidden transition-colors duration-200 ${
+      className={`app-viewport flex overflow-hidden overflow-x-hidden transition-colors duration-200 ${
         isLight
           ? 'bg-zinc-100 text-zinc-900'
           : isMidnight
@@ -562,7 +626,9 @@ export default function App() {
       }`}
     >
       <aside
-        className={`w-80 border-r flex flex-col transition-colors duration-200 ${
+        className={`w-full md:w-80 shrink-0 min-h-0 border-r flex flex-col transition-colors duration-200 ${
+          activePeer ? 'hidden md:flex' : 'flex'
+        } ${
           isLight
             ? 'bg-white border-zinc-200 text-zinc-900'
             : isMidnight
@@ -713,7 +779,7 @@ export default function App() {
         </div>
       </aside>
 
-      <main className="flex-1 flex flex-col">
+      <main className={`flex-1 min-w-0 min-h-0 flex flex-col ${activePeer ? 'flex' : 'hidden md:flex'}`}>
         {activePeer ? (
           <ChatBox
             currentUser={currentUser}
@@ -723,6 +789,7 @@ export default function App() {
             apiUrl={API_URL}
             onStartCall={handleStartCall}
             onOpenMusicRoom={handleOpenMusicRoom}
+            onBackToInbox={() => setActivePeer(null)}
             activeTheme={activeTheme}
           />
         ) : (
