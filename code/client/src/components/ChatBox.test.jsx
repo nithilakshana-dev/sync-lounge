@@ -123,4 +123,54 @@ describe('ChatBox realtime interactions', () => {
       },
     ]);
   });
+
+  it('keeps the empty state hidden while history loads and deduplicates live history', async () => {
+    let resolveHistory;
+    globalThis.fetch.mockImplementation(() => new Promise((resolve) => {
+      resolveHistory = resolve;
+    }));
+
+    render(
+      <ChatBox
+        currentUser={currentUser}
+        activePeer={activePeer}
+        isPeerOnline
+        socket={socket}
+        apiUrl="http://api.test"
+        onStartCall={() => {}}
+        onOpenMusicRoom={() => {}}
+        onBackToInbox={() => {}}
+      />
+    );
+    expect(screen.getByRole('status')).toHaveTextContent('Loading messages...');
+    expect(screen.queryByText('Say hello to Bob!')).toBeNull();
+
+    act(() => {
+      handlers.get('dm:receive')({
+        id: 'message-shared',
+        clientTempId: 'message-temp',
+        sender_id: activePeer.id,
+        receiver_id: currentUser.id,
+        content: 'One copy only',
+      });
+    });
+
+    await act(async () => {
+      resolveHistory({
+        ok: true,
+        status: 200,
+        json: async () => [{
+          id: 'message-shared',
+          sender_id: activePeer.id,
+          receiver_id: currentUser.id,
+          content: 'One copy only',
+        }],
+      });
+      await Promise.resolve();
+    });
+
+    expect(screen.queryByText('Loading messages...')).toBeNull();
+    expect(screen.getAllByText('One copy only')).toHaveLength(1);
+    expect(screen.queryByText('Say hello to Bob!')).toBeNull();
+  });
 });

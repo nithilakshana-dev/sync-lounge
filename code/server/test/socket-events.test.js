@@ -61,6 +61,15 @@ async function joinRoom(user, roomId) {
   return state;
 }
 
+function acknowledge(socket, event, payload) {
+  return new Promise((resolve, reject) => {
+    socket.timeout(1500).emit(event, payload, (error, response) => {
+      if (error) reject(error);
+      else resolve(response);
+    });
+  });
+}
+
 test('typing indicators relay only to the intended online user', async () => {
   const sender = await connectUser('qa-sender', 'Sender');
   const recipient = await connectUser('qa-recipient', 'Recipient');
@@ -119,10 +128,26 @@ test('music queue and playback state are restored after a user reconnects', asyn
     receiverId: guest.id,
     roomId,
   });
-  assert.deepEqual(await invite, {
+  const invitePayload = await invite;
+  assert.deepEqual(invitePayload, {
+    invitationId: invitePayload.invitationId,
     host: { id: host.id, username: host.username },
     roomId,
   });
+  assert.deepEqual(
+    await acknowledge(guest.client, 'music:join', {
+      roomId: `wrong-${roomId}`,
+      user: { id: guest.id, username: guest.username },
+    }),
+    { error: 'You do not have an active invitation to this music room.' }
+  );
+  assert.deepEqual(
+    await acknowledge(guest.client, 'music:accept', {
+      invitationId: invitePayload.invitationId,
+      roomId,
+    }),
+    { ok: true, hostUserId: host.id, roomId }
+  );
 
   await joinRoom(host, roomId);
   await joinRoom(guest, roomId);
@@ -157,8 +182,18 @@ test('music queue and playback state are restored after a user reconnects', asyn
   });
   await timeUpdate;
 
+  const seekUpdate = waitForEvent(guest.client, 'music:state');
+  host.client.emit('music:control', {
+    roomId,
+    action: 'seek',
+    currentTime: 72,
+  });
+  assert.ok((await seekUpdate).currentTime >= 72);
+
+  const peerLeft = waitForEvent(host.client, 'music:peer_left');
   guest.client.disconnect();
   clients.delete(guest.client);
+  assert.deepEqual(await peerLeft, { userId: guest.id });
   const reconnectedGuest = await connectUser(guest.id, guest.username);
   const restoredState = await joinRoom(reconnectedGuest, roomId);
   assert.equal(restoredState.queue[1].id, track.id);
@@ -171,4 +206,62 @@ test('music queue and playback state are restored after a user reconnects', asyn
   const removedState = await removeUpdate;
   assert.equal(removedState.queue.length, 1);
   assert.equal(removedState.currentIndex, 0);
+});
+
+test('music invitations deduplicate, decline, and allow a fresh invitation', async () => {
+  const host = await connectUser('qa-invite-host', 'Host');
+  const guest = await connectUser('qa-invite-guest', 'Guest');
+  const roomId = `qa-invite-room-${Date.now()}`;
+  const invitePayloadPromise = waitForEvent(guest.client, 'music:invited');
+  const inviteDetails = {
+    host: { id: host.id, username: host.username },
+    receiverId: guest.id,
+    roomId,
+  };
+  host.client.emit('music:invite', inviteDetails);
+  const firstInvite = await invitePayloadPromise;
+
+  const duplicates = [];
+  const collectDuplicate = (invite) => duplicates.push(invite);
+  guest.client.on('music:invited', collectDuplicate);
+  host.client.emit('music:invite', inviteDetails);
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  guest.client.off('music:invited', collectDuplicate);
+  assert.equal(duplicates.length, 0);
+
+  assert.deepEqual(
+    await acknowledge(guest.client, 'music:decline', {
+      invitationId: firstInvite.invitationId,
+      roomId,
+    }),
+    { ok: true }
+  );
+  const nextInvitePromise = waitForEvent(guest.client, 'music:invited');
+  host.client.emit('music:invite', inviteDetails);
+  const nextInvite = await nextInvitePromise;
+  assert.notEqual(nextInvite.invitationId, firstInvite.invitationId);
+  await acknowledge(guest.client, 'music:decline', {
+    invitationId: nextInvite.invitationId,
+    roomId,
+  });
+});
+
+test('call cancellation is delivered to both connected peers', async () => {
+  const caller = await connectUser('qa-call-sender', 'Caller');
+  const recipient = await connectUser('qa-call-recipient', 'Recipient');
+  const callId = 'qa-call-cancel';
+  const incoming = waitForEvent(recipient.client, 'call:incoming');
+  caller.client.emit('call:initiate', {
+    callId,
+    caller: { id: caller.id, username: caller.username },
+    receiverId: recipient.id,
+    isVideo: false,
+  });
+  assert.equal((await incoming).callId, callId);
+
+  const callerCancelled = waitForEvent(caller.client, 'call:cancelled');
+  const recipientCancelled = waitForEvent(recipient.client, 'call:cancelled');
+  caller.client.emit('call:end', { callId });
+  assert.equal((await callerCancelled).callId, callId);
+  assert.equal((await recipientCancelled).callId, callId);
 });

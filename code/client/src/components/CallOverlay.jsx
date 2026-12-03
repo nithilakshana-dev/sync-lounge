@@ -11,7 +11,8 @@ import {
 } from 'lucide-react';
 
 export default function CallOverlay({
-  callState, // 'incoming' | 'calling' | 'connected' | 'ending'
+  callState,
+  feedback = '',
   remoteUser,
   isVideo,
   localStream,
@@ -64,7 +65,8 @@ export default function CallOverlay({
   }, [isVideo, localStream]);
 
   const showLocalVideo = isVideo && localStream && !camOff &&
-    callState !== 'incoming' && callState !== 'ending';
+    callState !== 'incoming' &&
+    !['declined', 'cancelled', 'timed-out', 'failed', 'idle'].includes(callState);
   useEffect(() => {
     const element = localVideoRef.current;
     if (showLocalVideo && element && element.srcObject !== localStream) {
@@ -147,7 +149,7 @@ export default function CallOverlay({
     setSpeakerMuteState({ stream: remoteStream, muted });
   };
 
-  if (!callState || !remoteUser) return null;
+  if (!callState || callState === 'idle' || !remoteUser) return null;
 
   if (callState === 'incoming') {
     return (
@@ -189,7 +191,7 @@ export default function CallOverlay({
     );
   }
 
-  const isEnding = callState === 'ending';
+  const isEnding = ['declined', 'cancelled', 'timed-out', 'failed'].includes(callState);
   const mediaConnected = ['connected', 'completed'].includes(iceConnectionState);
   const mediaStatus = mediaConnected
     ? 'Media connected'
@@ -217,15 +219,19 @@ export default function CallOverlay({
           className={`text-xs mt-0.5 font-medium transition-colors duration-300 ${
             isEnding
               ? 'text-red-400'
-              : callState === 'calling'
+              : ['requesting-permission', 'ringing', 'connecting'].includes(callState)
               ? 'text-amber-400'
               : 'text-emerald-400'
           }`}
         >
           {isEnding
-            ? 'Call Ended'
-            : callState === 'calling'
+            ? feedback || 'Call ended'
+            : callState === 'requesting-permission'
+            ? 'Requesting microphone and camera permission...'
+            : callState === 'ringing'
             ? 'Ringing...'
+            : callState === 'connecting'
+            ? 'Connecting...'
             : `Connected • ${formatDuration(seconds)}`}
         </p>
         {callState === 'connected' && !isEnding && (
@@ -278,7 +284,7 @@ export default function CallOverlay({
         ) : (
           <div className="flex flex-col items-center">
             <div className="relative flex items-center justify-center w-28 h-28 mb-4">
-              {callState === 'calling' && (
+              {callState === 'ringing' && (
                 <>
                   <span className="absolute inset-0 rounded-full bg-emerald-500/20 animate-sonar" />
                   <span className="absolute inset-0 rounded-full bg-emerald-500/15 animate-sonar-delayed" />
@@ -302,8 +308,12 @@ export default function CallOverlay({
                 <>
                   <Volume2 className="w-4 h-4 text-emerald-400 animate-pulse" />
                   <span>
-                    {callState === 'calling'
+                    {callState === 'ringing'
                       ? 'Waiting for answer...'
+                      : callState === 'requesting-permission'
+                      ? 'Waiting for media permission...'
+                      : callState === 'connecting'
+                      ? 'Connecting call media...'
                       : mediaConnected ? 'Voice Active' : 'Waiting for remote media...'}
                   </span>
                 </>

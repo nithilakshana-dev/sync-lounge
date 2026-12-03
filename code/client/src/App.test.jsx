@@ -72,7 +72,7 @@ const defaultFetch = async (url) => {
     });
   }
   if (requestUrl.includes('/api/users/search')) {
-    return response({ error: 'User not found.' }, 404);
+    return response({ user: null });
   }
   return response({ error: 'Unexpected test request.' }, 500);
 };
@@ -115,11 +115,7 @@ describe('Sync Lounge interaction feedback', () => {
             );
           });
         }
-        return Promise.resolve(
-          searchAttempts === 2
-            ? response({ error: 'User not found.' }, 404)
-            : response({ error: 'Service unavailable.' }, 503)
-        );
+        return Promise.resolve(response({ error: 'Service unavailable.' }, 503));
       }
       return Promise.resolve(response([]));
     });
@@ -207,7 +203,7 @@ describe('Sync Lounge interaction feedback', () => {
         if (searchAttempts === 1) {
           return new Promise((resolve) => { resolveSearch = resolve; });
         }
-        return Promise.resolve(response({ error: 'User not found.' }, 404));
+        return Promise.resolve(response({ user: null }));
       }
       return defaultFetch(url);
     });
@@ -280,12 +276,54 @@ describe('Sync Lounge interaction feedback', () => {
     });
     expect(searchSignals).toHaveLength(2);
     await act(async () => {
-      resolveCurrentSearch(response({ error: 'User not found.' }, 404));
+      resolveCurrentSearch(response({ user: null }));
       await Promise.resolve();
     });
     expect(within(searchForm).getByRole('status')).toHaveTextContent(
       "No users found matching 'second-query'"
     );
+  });
+
+  it('keeps search in error when a timed-out request and retry both fail', async () => {
+    vi.useFakeTimers();
+    let attempts = 0;
+    globalThis.fetch.mockImplementation((url, options = {}) => {
+      if (String(url).includes('/api/users/search')) {
+        attempts += 1;
+        if (attempts === 1) {
+          return new Promise((_resolve, reject) => {
+            options.signal.addEventListener(
+              'abort',
+              () => reject(options.signal.reason),
+              { once: true }
+            );
+          });
+        }
+        return Promise.resolve(response({ error: 'Service unavailable.' }, 503));
+      }
+      return defaultFetch(url);
+    });
+
+    renderLoggedInApp();
+    const searchForm = screen.getByRole('search');
+    fireEvent.change(screen.getByRole('textbox', { name: 'Search users' }), {
+      target: { value: 'missing-user' },
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10300);
+    });
+    expect(within(searchForm).getByRole('alert')).toHaveTextContent('request timed out');
+    expect(within(searchForm).getByRole('button', { name: 'Retry' })).toBeInTheDocument();
+    expect(within(searchForm).queryByText(/No users found/)).toBeNull();
+
+    fireEvent.click(within(searchForm).getByRole('button', { name: 'Retry' }));
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(attempts).toBe(2);
+    expect(within(searchForm).getByRole('alert')).toHaveTextContent('temporarily unavailable');
+    expect(within(searchForm).queryByText(/No users found/)).toBeNull();
   });
 
   it('labels icon-only account and call controls for assistive technology', async () => {
@@ -316,5 +354,49 @@ describe('Sync Lounge interaction feedback', () => {
     expect(screen.getByRole('button', { name: 'Mute speaker' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Hang up call' })).toBeInTheDocument();
     unmount();
+  });
+
+  it('registers the user room on every socket connection', () => {
+    renderLoggedInApp();
+    const connectHandler = mocks.socket.on.mock.calls.find(
+      ([event]) => event === 'connect'
+    )?.[1];
+    expect(connectHandler).toEqual(expect.any(Function));
+
+    act(() => {
+      connectHandler();
+      connectHandler();
+    });
+
+    expect(
+      mocks.socket.emit.mock.calls.filter(([event]) => event === 'user:online')
+    ).toEqual([
+      ['user:online', { id: loggedInUser.id, peerId: null }],
+      ['user:online', { id: loggedInUser.id, peerId: null }],
+    ]);
+  });
+
+  it('handles incoming calls in the app shell and reports a decline', () => {
+    renderLoggedInApp();
+    const incomingHandler = mocks.socket.on.mock.calls.find(
+      ([event]) => event === 'call:incoming'
+    )?.[1];
+    expect(incomingHandler).toEqual(expect.any(Function));
+
+    act(() => {
+      incomingHandler({
+        callId: 'incoming-call',
+        caller: { id: 'peer-id', username: 'contact' },
+        peerId: 'remote-peer',
+        isVideo: false,
+      });
+    });
+    expect(screen.getByText(/Incoming Voice Call/)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Decline' }));
+    expect(screen.getByText('Call declined')).toBeInTheDocument();
+    expect(mocks.socket.emit).toHaveBeenCalledWith('call:reject', {
+      callId: 'incoming-call',
+    });
   });
 });

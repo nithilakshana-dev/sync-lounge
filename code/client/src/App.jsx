@@ -193,7 +193,6 @@ export default function App() {
 
   const peerInstanceRef = useRef(null);
   const peerInitializationRef = useRef(null);
-  const callRetryRef = useRef(null);
   const musicRetryRef = useRef(null);
   const searchDebounceRef = useRef(null);
   const searchControllerRef = useRef(null);
@@ -201,6 +200,7 @@ export default function App() {
   const localStreamRef = useRef(null);
   const callRef = useRef(null);
   const exitTimerRef = useRef(null);
+  const searchSequenceRef = useRef(0);
 
   const userId = currentUser?.id;
   const showQuickStart = Boolean(
@@ -208,7 +208,8 @@ export default function App() {
     quickStartDismissedFor !== userId &&
     localStorage.getItem(`sync_lounge_quickstart_dismissed_${userId}`) !== 'true'
   );
-  const [callState, setCallState] = useState(null);
+  const [callState, setCallState] = useState('idle');
+  const [callFeedback, setCallFeedback] = useState('');
   const [callRemoteUser, setCallRemoteUser] = useState(null);
   const [isVideoCall, setIsVideoCall] = useState(false);
   const [localStream, setLocalStream] = useState(null);
@@ -300,27 +301,32 @@ export default function App() {
     setPeerConnection(null);
   };
 
-  const cleanupCall = (animateExit = true) => {
+  const cleanupCall = (terminalState = 'idle', feedback = '') => {
     const call = callRef.current;
     callRef.current = null;
     clearTimeout(exitTimerRef.current);
     clearTimeout(call?.retryTimer);
+    clearTimeout(call?.failureTimer);
     closeMediaCall();
     localStreamRef.current?.getTracks().forEach((track) => track.stop());
     localStreamRef.current = null;
     setLocalStream(null);
 
-    if (animateExit && call?.phase !== 'incoming') {
-      setCallState('ending');
+    setCallState(terminalState);
+    setCallFeedback(feedback);
+    if (terminalState !== 'idle') {
       exitTimerRef.current = setTimeout(() => {
-        setCallState(null);
+        setCallState('idle');
+        setCallFeedback('');
         setCallRemoteUser(null);
-      }, 480);
+      }, 2500);
     } else {
-      setCallState(null);
       setCallRemoteUser(null);
+      setCallFeedback('');
     }
   };
+
+  const finishCallLocally = (state, feedback) => cleanupCall(state, feedback);
 
   const watchMediaCall = (call, mediaCall) => {
     activeMediaCallRef.current = mediaCall;
@@ -340,13 +346,21 @@ export default function App() {
     mediaCall.on('stream', (stream) => {
       if (activeMediaCallRef.current !== mediaCall || !stream?.getTracks().length) return;
       call.hasRemoteTracks = true;
+      clearTimeout(call.failureTimer);
       setRemoteStream(stream);
+      setCallState('connected');
     });
     mediaCall.on('close', () => {
       removeIceMonitor();
       if (activeMediaCallRef.current !== mediaCall) return;
       call.hasRemoteTracks = false;
       setRemoteStream(null);
+    });
+    mediaCall.on('error', (error) => {
+      if (callRef.current !== call || call.attempt < 2) return;
+      logClientError('call-media', error);
+      socket.emit('call:failed', { callId: call.id });
+      finishCallLocally('failed', 'Call media could not connect.');
     });
     return attachIceMonitor;
   };
@@ -377,7 +391,12 @@ export default function App() {
       setPeerConnection(mediaCall.peerConnection);
     } catch (error) {
       if (callRef.current === call) {
-        reportAppError('call', error, () => beginMediaAttempt(call, attempt));
+        if (attempt >= 2) {
+          socket.emit('call:failed', { callId: call.id });
+          finishCallLocally('failed', getErrorMessage(error, 'call'));
+        } else {
+          logClientError('call-media', error);
+        }
       }
     }
   };
@@ -443,7 +462,8 @@ export default function App() {
       socket.emit('get-online-users');
     };
     const handleDisconnect = (reason) => {
-      if (callRef.current) cleanupCall(false);
+      if (callRef.current) finishCallLocally('failed', 'Call service disconnected.');
+      setIncomingMusicInvite(null);
       reportAppError(
         'realtime',
         new Error(reason || 'Realtime connection interrupted'),
@@ -539,47 +559,79 @@ export default function App() {
       setCallRemoteUser(caller);
       setIsVideoCall(isVideo);
       setCallState('incoming');
+      setCallFeedback('');
     });
 
     socket.on('call:accepted', ({ callId, peerId }) => {
       const call = callRef.current;
-      if (call?.id !== callId || !['calling', 'accepting'].includes(call.phase)) return;
-      const isCaller = call.phase === 'calling';
+      if (call?.id !== callId || !['ringing', 'accepting'].includes(call.phase)) return;
+      const isCaller = call.phase === 'ringing';
 
-      call.phase = 'connected';
+      call.phase = 'connecting';
       call.remotePeerId = peerId;
-      setCallState('connected');
+      setCallState('connecting');
 
       if (isCaller) {
         beginMediaAttempt(call, 1);
         call.retryTimer = setTimeout(() => {
-          if (!hasConnectedMedia(call)) beginMediaAttempt(call, 2);
+          if (hasConnectedMedia(call)) return;
+          beginMediaAttempt(call, 2);
+          call.failureTimer = setTimeout(() => {
+            if (callRef.current !== call || hasConnectedMedia(call)) return;
+            socket.emit('call:failed', { callId: call.id });
+            finishCallLocally('failed', 'Call media could not connect.');
+          }, MEDIA_RETRY_MS);
         }, MEDIA_RETRY_MS);
       }
     });
 
     socket.on('call:rejected', ({ callId }) => {
       if (callRef.current?.id !== callId) return;
-      cleanupCall(true);
-      alert('Call was declined.');
+      finishCallLocally('declined', 'Call declined');
     });
 
     socket.on('call:ended', ({ callId }) => {
-      if (callRef.current?.id === callId) cleanupCall(true);
+      if (callRef.current?.id === callId) finishCallLocally('cancelled', 'Call ended');
     });
 
     socket.on('call:unavailable', ({ callId, reason }) => {
       if (callRef.current?.id !== callId) return;
-      cleanupCall(false);
-      reportAppError(
-        'call',
-        new Error(reason || 'User is unavailable'),
-        () => callRetryRef.current?.(withVideo)
+      finishCallLocally(
+        'failed',
+        reason === 'User offline/unavailable' ? reason : 'User offline/unavailable'
       );
     });
 
-    socket.on('music:invited', ({ host, roomId }) => {
-      setIncomingMusicInvite({ host, roomId });
+    socket.on('call:timed-out', ({ callId }) => {
+      if (callRef.current?.id === callId) {
+        finishCallLocally('timed-out', 'No answer (timed out)');
+      }
+    });
+
+    socket.on('call:cancelled', ({ callId }) => {
+      if (callRef.current?.id === callId) {
+        finishCallLocally('cancelled', 'Call cancelled');
+      }
+    });
+
+    socket.on('call:failed', ({ callId }) => {
+      if (callRef.current?.id === callId) {
+        finishCallLocally('failed', 'Call failed');
+      }
+    });
+
+    socket.on('music:invited', ({ invitationId, host, roomId }) => {
+      setIncomingMusicInvite({ invitationId, host, roomId });
+    });
+    socket.on('music:invite_expired', ({ invitationId }) => {
+      setIncomingMusicInvite((current) =>
+        current?.invitationId === invitationId ? null : current
+      );
+    });
+    socket.on('music:invite_cancelled', ({ invitationId }) => {
+      setIncomingMusicInvite((current) =>
+        current?.invitationId === invitationId ? null : current
+      );
     });
     const handleMusicUnavailable = ({ reason }) => {
       reportAppError(
@@ -615,9 +667,14 @@ export default function App() {
       socket.off('call:rejected');
       socket.off('call:ended');
       socket.off('call:unavailable');
+      socket.off('call:timed-out');
+      socket.off('call:cancelled');
+      socket.off('call:failed');
       socket.off('music:invited');
+      socket.off('music:invite_expired');
+      socket.off('music:invite_cancelled');
       socket.off('music:unavailable', handleMusicUnavailable);
-      cleanupCall(false);
+      cleanupCall();
       if (peerInitializationRef.current === peerInitialization) {
         peerInitializationRef.current = null;
       }
@@ -646,18 +703,19 @@ export default function App() {
   };
 
   const handleStartCall = async (withVideo) => {
-    callRetryRef.current = (retryVideo = withVideo) => handleStartCall(retryVideo);
     if (!activePeer || callRef.current) return;
     clearTimeout(exitTimerRef.current);
-    const call = { id: crypto.randomUUID(), phase: 'preparing', isVideo: withVideo };
+    const call = { id: crypto.randomUUID(), phase: 'requesting-permission', isVideo: withVideo };
     callRef.current = call;
+    setCallRemoteUser(activePeer);
+    setIsVideoCall(withVideo);
+    setCallState('requesting-permission');
+    setCallFeedback('');
 
     try {
       if (!await prepareCallMedia(call, withVideo)) return;
-      call.phase = 'calling';
-      setIsVideoCall(withVideo);
-      setCallRemoteUser(activePeer);
-      setCallState('calling');
+      call.phase = 'ringing';
+      setCallState('ringing');
 
       socket.emit('call:initiate', {
         callId: call.id,
@@ -671,20 +729,22 @@ export default function App() {
       });
     } catch (error) {
       if (callRef.current !== call) return;
-      cleanupCall(false);
-      reportAppError('call', error, () => handleStartCall(withVideo));
+      finishCallLocally('failed', getErrorMessage(error, 'call'));
     }
   };
 
   const handleAcceptCall = async () => {
     const call = callRef.current;
     if (call?.phase !== 'incoming') return;
-    call.phase = 'accepting';
+    call.phase = 'requesting-permission';
+    setCallState('requesting-permission');
 
     try {
       if (!await prepareCallMedia(call, isVideoCall)) return;
       // The PeerJS offer can arrive before the Socket.IO acceptance echo.
       call.readyToAnswer = true;
+      call.phase = 'accepting';
+      setCallState('connecting');
       socket.emit('call:accepted', {
         callId: call.id,
         to: callRemoteUser.id,
@@ -692,23 +752,24 @@ export default function App() {
       });
     } catch (error) {
       if (callRef.current !== call) return;
-      call.phase = 'incoming';
-      reportAppError('call', error, () => handleAcceptCall());
+      socket.emit('call:failed', { callId: call.id });
+      finishCallLocally('failed', getErrorMessage(error, 'call'));
     }
   };
 
   const handleRejectCall = () => {
     const call = callRef.current;
     if (!call) return;
-    socket.emit(call.readyToAnswer ? 'call:end' : 'call:reject', { callId: call.id });
-    cleanupCall(false);
+    const incoming = ['incoming', 'requesting-permission'].includes(call.phase) && !call.readyToAnswer;
+    socket.emit(incoming ? 'call:reject' : 'call:end', { callId: call.id });
+    finishCallLocally(incoming ? 'declined' : 'cancelled', incoming ? 'Call declined' : 'Call cancelled');
   };
 
   const handleEndCall = () => {
     const call = callRef.current;
     if (!call) return;
     socket.emit('call:end', { callId: call.id });
-    cleanupCall(true);
+    finishCallLocally('cancelled', 'Call ended');
   };
 
   const handleOpenMusicRoom = () => {
@@ -734,8 +795,32 @@ export default function App() {
 
   const handleAcceptMusicInvite = () => {
     if (!incomingMusicInvite) return;
-    setMusicPeer(incomingMusicInvite.host);
-    setMusicRoomId(incomingMusicInvite.roomId);
+    const invite = incomingMusicInvite;
+    socket.timeout(12000).emit(
+      'music:accept',
+      { invitationId: invite.invitationId, roomId: invite.roomId },
+      (timeoutError, response) => {
+        if (timeoutError || response?.error) {
+          reportAppError(
+            'music',
+            timeoutError || new Error(response.error),
+            () => setIncomingMusicInvite(invite)
+          );
+          return;
+        }
+        setMusicPeer(invite.host);
+        setMusicRoomId(response.roomId);
+        setIncomingMusicInvite(null);
+      }
+    );
+  };
+
+  const handleDeclineMusicInvite = () => {
+    if (!incomingMusicInvite) return;
+    socket.emit('music:decline', {
+      invitationId: incomingMusicInvite.invitationId,
+      roomId: incomingMusicInvite.roomId,
+    });
     setIncomingMusicInvite(null);
   };
 
@@ -799,7 +884,16 @@ export default function App() {
     return runAuthAction(action, 'guest');
   };
 
-  const openUserChat = (user) => {
+  const cancelPendingSearch = useCallback(() => {
+    clearTimeout(searchDebounceRef.current);
+    searchDebounceRef.current = null;
+    searchControllerRef.current?.abort();
+    searchControllerRef.current = null;
+    searchSequenceRef.current += 1;
+  }, []);
+
+  const openUserChat = useCallback((user) => {
+    cancelPendingSearch();
     setContacts((previous) =>
       previous.some((contact) => contact.id === user.id)
         ? previous
@@ -815,13 +909,19 @@ export default function App() {
       canRetry: false,
       retryOnSuccess: false,
     });
-  };
+  }, [cancelPendingSearch]);
 
-  const performUserSearch = useCallback(async (queryValue, { signal, openOnSuccess = false } = {}) => {
+  const performUserSearch = useCallback(async (queryValue, { openOnSuccess = false } = {}) => {
     const query = queryValue.trim();
     if (!query) return;
+    clearTimeout(searchDebounceRef.current);
+    searchDebounceRef.current = null;
+    searchControllerRef.current?.abort();
+    const controller = new AbortController();
+    searchControllerRef.current = controller;
+    const requestSequence = ++searchSequenceRef.current;
     setSearchState({
-      status: 'loading',
+      status: 'searching',
       query,
       error: '',
       user: null,
@@ -830,13 +930,28 @@ export default function App() {
     });
 
     try {
-      const user = await requestJson(
+      const result = await requestJson(
         `${API_URL}/api/users/search?handle=${encodeURIComponent(query)}`,
-        { signal },
-        { context: 'search' }
+        { signal: controller.signal },
+        { context: 'search', timeoutMs: 10000 }
       );
-      if (signal?.aborted) return;
-      if (user.id === currentUser.id) {
+      if (controller.signal.aborted || requestSequence !== searchSequenceRef.current) return;
+      const user = result?.user === null ? null : result?.user || result;
+      if (!user) {
+        setSearchState({
+          status: 'empty',
+          query,
+          error: '',
+          user: null,
+          canRetry: false,
+          retryOnSuccess: false,
+        });
+        return;
+      }
+      if (typeof user.id !== 'string') {
+        throw new Error('Search response did not contain a valid user.');
+      }
+      if (user.id === userId) {
         setSearchState({
           status: 'error',
           query,
@@ -852,7 +967,7 @@ export default function App() {
         openUserChat(user);
       } else {
         setSearchState({
-          status: 'found',
+          status: 'results',
           query,
           error: '',
           user,
@@ -861,20 +976,23 @@ export default function App() {
         });
       }
     } catch (error) {
-      if (signal?.aborted || error?.name === 'AbortError') return;
-      const notFound = error.status === 404;
+      if (
+        controller.signal.aborted ||
+        error?.name === 'AbortError' ||
+        requestSequence !== searchSequenceRef.current
+      ) return;
       setSearchState({
-        status: notFound ? 'notFound' : 'error',
+        status: 'error',
         query,
-        error: notFound
-          ? `No users found matching '${query}'`
-          : getErrorMessage(error, 'search'),
+        error: getErrorMessage(error, 'search'),
         user: null,
         canRetry: true,
         retryOnSuccess: openOnSuccess,
       });
+    } finally {
+      if (searchControllerRef.current === controller) searchControllerRef.current = null;
     }
-  }, [currentUser?.id]);
+  }, [userId, openUserChat]);
 
   useEffect(() => {
     const query = searchHandle.trim();
@@ -882,30 +1000,27 @@ export default function App() {
       return undefined;
     }
 
-    const controller = new AbortController();
-    searchControllerRef.current = controller;
     const timer = setTimeout(
-      () => performUserSearch(query, { signal: controller.signal }),
+      () => performUserSearch(query),
       300
     );
     searchDebounceRef.current = timer;
     return () => {
       clearTimeout(timer);
-      controller.abort();
-      if (searchControllerRef.current === controller) {
-        searchControllerRef.current = null;
-      }
       if (searchDebounceRef.current === timer) {
         searchDebounceRef.current = null;
       }
     };
   }, [searchHandle, performUserSearch]);
 
+  useEffect(() => () => cancelPendingSearch(), [cancelPendingSearch]);
+
   const handleSearchUser = (event) => {
     event.preventDefault();
     const query = searchHandle.trim();
     if (!query) return;
     if (query.length < 3) {
+      cancelPendingSearch();
       setSearchState({
         status: 'error',
         query,
@@ -916,14 +1031,10 @@ export default function App() {
       });
       return;
     }
-    if (searchState.status === 'found' && searchState.query === query) {
+    if (searchState.status === 'results' && searchState.query === query) {
       openUserChat(searchState.user);
       return;
     }
-    clearTimeout(searchDebounceRef.current);
-    searchDebounceRef.current = null;
-    searchControllerRef.current?.abort();
-    searchControllerRef.current = null;
     performUserSearch(query, { openOnSuccess: true });
   };
 
@@ -940,7 +1051,8 @@ export default function App() {
   };
 
   const handleLogout = () => {
-    cleanupCall(false);
+    if (callRef.current) socket.emit('call:end', { callId: callRef.current.id });
+    cleanupCall();
     localStorage.removeItem('sync_lounge_user');
     setCurrentUser(null);
     setContacts([]);
@@ -1241,14 +1353,15 @@ export default function App() {
               placeholder="Search username (e.g. sanjay)"
               aria-label="Search users"
               aria-describedby="search-status"
-              aria-busy={searchState.status === 'loading'}
+              aria-busy={searchState.status === 'searching'}
               value={searchHandle}
               onChange={(event) => {
                 const value = event.target.value;
                 const query = value.trim();
+                cancelPendingSearch();
                 setSearchHandle(value);
                 setSearchState({
-                  status: query.length >= 3 ? 'debouncing' : 'idle',
+                  status: 'idle',
                   query,
                   error: '',
                   user: null,
@@ -1267,17 +1380,16 @@ export default function App() {
             {searchHandle.trim().length > 0 && searchHandle.trim().length < 3 && (
               <p className="text-zinc-500">Enter at least 3 characters to search.</p>
             )}
-            {searchState.status === 'loading' && (
+            {searchState.status === 'searching' && (
               <p className="flex items-center gap-2 text-zinc-400">
                 <LoaderCircle aria-hidden="true" className="h-3.5 w-3.5 animate-spin" />
                 Searching users...
               </p>
             )}
-            {searchState.status === 'debouncing' && (
-              <p className="text-zinc-500">Preparing search...</p>
-            )}
-            {searchState.status === 'notFound' && (
-              <p role="status" className="text-zinc-400">{searchState.error}</p>
+            {searchState.status === 'empty' && (
+              <p role="status" className="text-zinc-400">
+                No users found matching &apos;{searchState.query}&apos;
+              </p>
             )}
             {searchState.status === 'error' && (
               <div role="alert" className="text-red-400">
@@ -1297,7 +1409,7 @@ export default function App() {
                 )}
               </div>
             )}
-            {searchState.status === 'found' && searchState.user && (
+            {searchState.status === 'results' && searchState.user && (
               <button
                 type="button"
                 onClick={() => openUserChat(searchState.user)}
@@ -1317,7 +1429,7 @@ export default function App() {
             <span className="text-[10px] text-zinc-500">{contacts.length}</span>
           </div>
           {contacts.length === 0 ? (
-            searchState.status === 'notFound' ? null : (
+            searchState.status === 'empty' ? null : (
               <div className="text-center text-zinc-500 text-xs mt-10 px-4">
                 <UserPlus className="w-6 h-6 mx-auto mb-2 opacity-50" />
                 Search someone&apos;s unique username above to start a chat.
@@ -1411,11 +1523,7 @@ export default function App() {
           />
         ) : (
           <div className="flex-1 flex items-center justify-center">
-            {searchState.status === 'notFound' ? (
-              <p role="status" className="px-4 text-center text-zinc-400 text-sm">
-                No users found matching &apos;{searchState.query}&apos;
-              </p>
-            ) : searchState.status === 'error' ? (
+            {searchState.status === 'error' ? (
               <div role="alert" className="px-4 text-center text-red-400 text-sm">
                 <p>{searchState.error}</p>
                 {searchState.canRetry && (
@@ -1453,6 +1561,7 @@ export default function App() {
 
       <CallOverlay
         callState={callState}
+        feedback={callFeedback}
         remoteUser={callRemoteUser}
         isVideo={isVideoCall}
         localStream={localStream}
@@ -1473,7 +1582,7 @@ export default function App() {
           </p>
           <div className="grid grid-cols-2 gap-2">
             <button
-              onClick={() => setIncomingMusicInvite(null)}
+              onClick={handleDeclineMusicInvite}
               className="py-2 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-zinc-300 text-xs font-semibold cursor-pointer"
             >
               Ignore

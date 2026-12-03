@@ -190,6 +190,9 @@ function isValidId(value) {
 // Track every active socket for each normalized user ID.
 const onlineUsers = new Map();
 const musicRooms = new Map();
+const musicInvitations = new Map();
+const CALL_RING_TIMEOUT_MS = 35_000;
+const MUSIC_INVITATION_TTL_MS = 60_000;
 const DEFAULT_MUSIC_TRACK = {
   id: 'default-1',
   videoId: 'jfKfPfyJRdk',
@@ -208,11 +211,6 @@ function broadcastOnlineUsers() {
   io.emit('presence:update', userIds);
 }
 
-function getUserSocketId(userId) {
-  const socketIds = getUserSocketIds(userId);
-  return socketIds?.values().next().value;
-}
-
 function getUserSocketIds(userId) {
   return onlineUsers.get(String(userId).toLowerCase());
 }
@@ -220,8 +218,10 @@ function getUserSocketIds(userId) {
 function getMusicRoom(roomId, hostUserId) {
   let room = musicRooms.get(roomId);
   if (!room) {
+    const normalizedHostId = hostUserId ? String(hostUserId).toLowerCase() : null;
     room = {
-      hostUserId: hostUserId ? String(hostUserId).toLowerCase() : null,
+      hostUserId: normalizedHostId,
+      members: new Set(normalizedHostId ? [normalizedHostId] : []),
       queue: [{ ...DEFAULT_MUSIC_TRACK }],
       currentIndex: 0,
       isPlaying: false,
@@ -231,6 +231,7 @@ function getMusicRoom(roomId, hostUserId) {
     musicRooms.set(roomId, room);
   } else if (!room.hostUserId && hostUserId) {
     room.hostUserId = String(hostUserId).toLowerCase();
+    room.members.add(room.hostUserId);
   }
   return room;
 }
@@ -252,11 +253,44 @@ function broadcastMusicRoomState(roomId, room) {
   io.to(roomId).emit('music:state', getMusicRoomSnapshot(room));
 }
 
-function finishCall(call, socket, event) {
-  const other = socket === call.caller ? call.callee : call.caller;
-  call.caller.data.call = null;
-  call.callee.data.call = null;
-  other.emit(event, { callId: call.id });
+function logCallEvent(call, event, reason) {
+  const safeId = (value) => {
+    const id = String(value || '');
+    return /^[a-zA-Z0-9_-]{1,128}$/.test(id) ? id : '[invalid]';
+  };
+  const safeReason = new Set([
+    'accepted',
+    'busy',
+    'cancelled',
+    'declined',
+    'disconnected',
+    'failed',
+    'hangup',
+    'offline',
+    'ringing',
+    'timeout',
+    'unavailable',
+  ]).has(reason) ? reason : 'unknown';
+  console.info('[SyncLounge:call]', JSON.stringify({
+    callId: safeId(call?.id),
+    senderId: safeId(call?.caller?.userId),
+    recipientId: safeId(call?.callee?.userId),
+    event,
+    timestamp: new Date().toISOString(),
+    reason: safeReason,
+  }));
+}
+
+function finishCall(call, event, reason) {
+  if (!call || call.finished) return;
+  call.finished = true;
+  clearTimeout(call.timeout);
+  if (call.caller.data.call === call) call.caller.data.call = null;
+  if (call.callee.data.call === call) call.callee.data.call = null;
+  const payload = { callId: call.id, reason };
+  call.caller.emit(event, payload);
+  call.callee.emit(event, payload);
+  logCallEvent(call, event, reason);
 }
 
 function removeSocketPresence(socket) {
@@ -265,12 +299,36 @@ function removeSocketPresence(socket) {
   const userId = socket.userId;
   const socketIds = onlineUsers.get(userId);
   socketIds?.delete(socket.id);
+  socket.leave(`user:${userId}`);
   socket.userId = null;
 
   if (socketIds?.size === 0) {
+    cancelMusicInvitationsForUser(userId);
     onlineUsers.delete(userId);
     io.emit('user-offline', { userId });
     broadcastOnlineUsers();
+  }
+}
+
+function getMusicInvitationKey(senderId, recipientId, roomId) {
+  return `${senderId}\u0000${recipientId}\u0000${roomId}`;
+}
+
+function removeMusicInvitation(invitation, event, reason) {
+  clearTimeout(invitation.timeout);
+  musicInvitations.delete(invitation.key);
+  if (event) {
+    const payload = { invitationId: invitation.id, roomId: invitation.roomId, reason };
+    io.to(`user:${invitation.senderId}`).emit(event, payload);
+    io.to(`user:${invitation.recipientId}`).emit(event, payload);
+  }
+}
+
+function cancelMusicInvitationsForUser(userId) {
+  for (const invitation of musicInvitations.values()) {
+    if (invitation.senderId === userId || invitation.recipientId === userId) {
+      removeMusicInvitation(invitation, 'music:invite_cancelled', 'disconnected');
+    }
   }
 }
 
@@ -410,7 +468,7 @@ app.get('/api/users/search', async (req, res) => {
       .maybeSingle();
 
     if (error) throw error;
-    if (!user) return res.status(404).json({ error: 'User not found' });
+    if (!user) return res.json({ user: null });
 
     res.json(user);
   } catch (err) {
@@ -591,13 +649,13 @@ app.get('/api/conversations/:userId', async (req, res) => {
 io.on('connection', (socket) => {
   socket.on('user:online', (user) => {
     const rawUserId = user && typeof user === 'object' ? user.id : user;
-    if (rawUserId === undefined || rawUserId === null || String(rawUserId).trim() === '') {
+    if (!isValidId(rawUserId)) {
       return;
     }
 
     const userId = String(rawUserId).toLowerCase();
     if (socket.userId && socket.userId !== userId) {
-      if (socket.data.call) finishCall(socket.data.call, socket, 'call:ended');
+      if (socket.data.call) finishCall(socket.data.call, 'call:ended', 'disconnected');
       removeSocketPresence(socket);
     }
 
@@ -610,6 +668,7 @@ io.on('connection', (socket) => {
     socketIds.add(socket.id);
     socket.userId = userId;
     socket.data.peerId = typeof user?.peerId === 'string' && user.peerId ? user.peerId : null;
+    socket.join(`user:${userId}`);
 
     if (!wasOnline) {
       io.emit('user-online', { userId });
@@ -624,7 +683,7 @@ io.on('connection', (socket) => {
   // 1-on-1 Direct Messages
   socket.on('dm:send', async (payload = {}, acknowledge) => {
     const acknowledgeRequest = typeof acknowledge === 'function' ? acknowledge : () => {};
-    const { senderId, receiverId, content, replyTo } = payload || {};
+    const { senderId, receiverId, content, replyTo, clientTempId } = payload || {};
     const validReply =
       replyTo === undefined || replyTo === null
         ? null
@@ -643,6 +702,7 @@ io.on('connection', (socket) => {
     if (!socket.userId || String(senderId).toLowerCase() !== socket.userId ||
         !isValidId(receiverId) || String(receiverId).toLowerCase() === socket.userId ||
         typeof content !== 'string' || !content.trim() || content.length > 1000 ||
+        (clientTempId !== undefined && !isValidId(clientTempId)) ||
         validReply === false) {
       acknowledgeRequest({ error: 'Invalid message request.' });
       return;
@@ -659,7 +719,11 @@ io.on('connection', (socket) => {
 
       if (error) throw error;
 
-      const message = { ...savedMsg, replyTo: validReply || null };
+      const message = {
+        ...savedMsg,
+        replyTo: validReply || null,
+        ...(clientTempId ? { clientTempId } : {}),
+      };
       const senderSocketIds = [...(getUserSocketIds(senderId) || [])];
       const receiverSocketIds = [...(getUserSocketIds(receiverId) || [])];
       io.to(senderSocketIds).emit('dm:receive', message);
@@ -721,7 +785,14 @@ io.on('connection', (socket) => {
 
   // Bind each call to the two sockets that actually own its media peers.
   socket.on('call:initiate', ({ callId, caller, receiverId, isVideo } = {}) => {
-    const unavailable = (reason) => socket.emit('call:unavailable', { callId, reason });
+    const unavailable = (message, reason = 'unavailable') => {
+      logCallEvent({
+        id: callId,
+        caller: socket,
+        callee: { userId: receiverId },
+      }, 'call:unavailable', reason);
+      socket.emit('call:unavailable', { callId, reason: message });
+    };
     if (typeof callId !== 'string' || callId.length > 128 ||
         !isValidId(receiverId) || typeof isVideo !== 'boolean' ||
         typeof caller?.username !== 'string' || caller.username.length > 32 ||
@@ -734,16 +805,27 @@ io.on('connection', (socket) => {
     const candidates = [...(onlineUsers.get(targetId) || [])]
       .map((id) => io.sockets.sockets.get(id))
       .filter(Boolean);
-    if (candidates.length === 0) return unavailable('User is offline');
+    if (candidates.length === 0) {
+      return unavailable('User offline/unavailable', 'offline');
+    }
 
     const available = candidates.filter((candidate) => !candidate.data.call);
     const callee = available.find((candidate) => candidate.data.peerId) || available[0];
     if (!callee || targetId === socket.userId || socket.data.call) {
-      return unavailable('User is busy');
+      return unavailable('User is busy', 'busy');
     }
 
-    const call = { id: callId, caller: socket, callee, callerPeerId: socket.data.peerId, accepted: false };
+    const call = {
+      id: callId,
+      caller: socket,
+      callee,
+      callerPeerId: socket.data.peerId,
+      accepted: false,
+      finished: false,
+    };
     socket.data.call = callee.data.call = call;
+    call.timeout = setTimeout(() => finishCall(call, 'call:timed-out', 'timeout'), CALL_RING_TIMEOUT_MS);
+    logCallEvent(call, 'call:incoming', 'ringing');
     callee.emit('call:incoming', { callId, caller, peerId: call.callerPeerId, isVideo });
   });
 
@@ -755,12 +837,14 @@ io.on('connection', (socket) => {
         call.caller.userId !== String(to).toLowerCase()) return;
 
     if (!peerId || socket.data.peerId !== peerId || call.caller.data.peerId !== call.callerPeerId) {
-      finishCall(call, socket, 'call:ended');
+      finishCall(call, 'call:failed', 'unavailable');
       socket.emit('call:unavailable', { callId, reason: 'Call service disconnected. Please try again.' });
       return;
     }
 
     call.accepted = true;
+    clearTimeout(call.timeout);
+    logCallEvent(call, 'call:accepted', 'accepted');
     socket.emit('call:accepted', { callId, peerId: call.callerPeerId });
     call.caller.emit('call:accepted', { callId, peerId });
   });
@@ -769,14 +853,23 @@ io.on('connection', (socket) => {
     if (typeof callId !== 'string' || callId.length > 128) return;
     const call = socket.data.call;
     if (call?.id === callId && call.callee === socket && !call.accepted) {
-      finishCall(call, socket, 'call:rejected');
+      finishCall(call, 'call:rejected', 'declined');
     }
   });
 
   socket.on('call:end', ({ callId } = {}) => {
     if (typeof callId !== 'string' || callId.length > 128) return;
     const call = socket.data.call;
-    if (call?.id === callId) finishCall(call, socket, 'call:ended');
+    if (call?.id === callId) {
+      finishCall(call, call.accepted ? 'call:ended' : 'call:cancelled', call.accepted ? 'hangup' : 'cancelled');
+    }
+  });
+
+  socket.on('call:failed', ({ callId } = {}) => {
+    const call = socket.data.call;
+    if (typeof callId === 'string' && call?.id === callId) {
+      finishCall(call, 'call:failed', 'failed');
+    }
   });
 
   // Synchronized Music Room Signaling & Playback Sync
@@ -788,13 +881,95 @@ io.on('connection', (socket) => {
       socket.emit('music:unavailable', { reason: 'Invalid music room request.' });
       return;
     }
-    const receiverSocketId = getUserSocketId(receiverId);
-    if (!receiverSocketId) {
-      socket.emit('music:unavailable', { reason: 'User is offline' });
+    const recipientId = String(receiverId).toLowerCase();
+    if (recipientId === socket.userId) {
+      socket.emit('music:unavailable', { reason: 'Cannot invite yourself to a music room.' });
       return;
     }
-    getMusicRoom(roomId, host.id);
-    io.to([...(getUserSocketIds(receiverId) || [])]).emit('music:invited', { host, roomId });
+    if (!getUserSocketIds(recipientId)?.size) {
+      socket.emit('music:unavailable', { reason: 'User offline/unavailable' });
+      return;
+    }
+
+    const invitationKey = getMusicInvitationKey(socket.userId, recipientId, roomId);
+    const existing = musicInvitations.get(invitationKey);
+    if (existing && existing.expiresAt > Date.now()) return;
+    if (existing) removeMusicInvitation(existing);
+
+    const room = getMusicRoom(roomId, socket.userId);
+    if (room.hostUserId !== socket.userId) {
+      socket.emit('music:unavailable', { reason: 'Music room is owned by another user.' });
+      return;
+    }
+    room.members.add(socket.userId);
+    const invitation = {
+      id: crypto.randomUUID(),
+      key: invitationKey,
+      senderId: socket.userId,
+      recipientId,
+      roomId,
+      expiresAt: Date.now() + MUSIC_INVITATION_TTL_MS,
+    };
+    invitation.timeout = setTimeout(() => {
+      if (musicInvitations.get(invitationKey) !== invitation) return;
+      removeMusicInvitation(invitation, 'music:invite_expired', 'timeout');
+      io.to(`user:${invitation.senderId}`).emit('music:unavailable', {
+        reason: 'Music room invitation expired.',
+      });
+    }, MUSIC_INVITATION_TTL_MS);
+    musicInvitations.set(invitationKey, invitation);
+    io.to(`user:${recipientId}`).emit('music:invited', {
+      invitationId: invitation.id,
+      host: { id: socket.userId, username: host.username },
+      roomId,
+    });
+  });
+
+  socket.on('music:accept', ({ invitationId, roomId } = {}, acknowledge) => {
+    const acknowledgeRequest = typeof acknowledge === 'function' ? acknowledge : () => {};
+    const invitation = [...musicInvitations.values()].find(
+      (item) => item.id === invitationId && item.recipientId === socket.userId &&
+        item.roomId === roomId
+    );
+    if (!invitation || invitation.expiresAt <= Date.now()) {
+      if (invitation) removeMusicInvitation(invitation, 'music:invite_expired', 'timeout');
+      acknowledgeRequest({ error: 'Music room invitation expired or is no longer available.' });
+      return;
+    }
+    if (!getUserSocketIds(invitation.senderId)?.size) {
+      removeMusicInvitation(invitation, 'music:invite_cancelled', 'disconnected');
+      acknowledgeRequest({ error: 'The host is no longer available.' });
+      return;
+    }
+
+    const room = getMusicRoom(invitation.roomId, invitation.senderId);
+    room.members.add(invitation.recipientId);
+    removeMusicInvitation(invitation);
+    io.to(`user:${invitation.senderId}`).emit('music:invite_accepted', {
+      invitationId,
+      roomId,
+      recipientId: socket.userId,
+    });
+    acknowledgeRequest({ ok: true, hostUserId: room.hostUserId, roomId });
+  });
+
+  socket.on('music:decline', ({ invitationId, roomId } = {}, acknowledge) => {
+    const acknowledgeRequest = typeof acknowledge === 'function' ? acknowledge : () => {};
+    const invitation = [...musicInvitations.values()].find(
+      (item) => item.id === invitationId && item.recipientId === socket.userId &&
+        item.roomId === roomId
+    );
+    if (!invitation) {
+      acknowledgeRequest({ error: 'Music room invitation is no longer available.' });
+      return;
+    }
+    removeMusicInvitation(invitation);
+    io.to(`user:${invitation.senderId}`).emit('music:invite_declined', {
+      invitationId,
+      roomId,
+      recipientId: socket.userId,
+    });
+    acknowledgeRequest({ ok: true });
   });
 
   socket.on('music:join', ({ roomId, user } = {}, acknowledge) => {
@@ -806,7 +981,11 @@ io.on('connection', (socket) => {
       return;
     }
     try {
-      const room = getMusicRoom(roomId, user.id);
+      const room = musicRooms.get(roomId);
+      if (!room || !room.members.has(socket.userId)) {
+        acknowledgeRequest({ error: 'You do not have an active invitation to this music room.' });
+        return;
+      }
       socket.join(roomId);
       socket.to(roomId).emit('music:peer_joined', { user: { id: user.id, username: user.username } });
       socket.emit('music:state', getMusicRoomSnapshot(room));
@@ -872,16 +1051,18 @@ io.on('connection', (socket) => {
 
   socket.on('music:control', ({ roomId, action, currentTime, trackIndex } = {}) => {
     if (!socket.rooms.has(roomId) ||
-        !['play', 'pause', 'change_track'].includes(action) ||
+        !['play', 'pause', 'seek', 'change_track'].includes(action) ||
         (currentTime !== undefined && (!Number.isFinite(currentTime) || currentTime < 0)) ||
         (trackIndex !== undefined && (!Number.isInteger(trackIndex) || trackIndex < 0))) return;
     const room = musicRooms.get(roomId);
-    if (!room) return;
+    if (!room?.members.has(socket.userId)) return;
     if (action === 'change_track') {
       if (room.hostUserId !== socket.userId || trackIndex >= room.queue.length) return;
       room.currentIndex = trackIndex;
       room.currentTime = 0;
       room.isPlaying = true;
+    } else if (action === 'seek') {
+      room.currentTime = currentTime ?? room.currentTime;
     } else {
       room.currentTime = currentTime ?? room.currentTime;
       room.isPlaying = action === 'play';
@@ -898,11 +1079,27 @@ io.on('connection', (socket) => {
   socket.on('music:leave', ({ roomId } = {}) => {
     if (typeof roomId !== 'string' || !socket.rooms.has(roomId)) return;
     socket.leave(roomId);
-    socket.to(roomId).emit('music:peer_left');
+    socket.to(roomId).emit('music:peer_left', { userId: socket.userId });
+  });
+
+  socket.on('disconnecting', () => {
+    const disconnectedUserId = socket.userId;
+    if (!disconnectedUserId) return;
+    for (const roomId of socket.rooms) {
+      if (!musicRooms.has(roomId)) continue;
+      const anotherUserSocketInRoom = [...(io.sockets.adapter.rooms.get(roomId) || [])]
+        .some((socketId) => {
+          if (socketId === socket.id) return false;
+          return io.sockets.sockets.get(socketId)?.userId === disconnectedUserId;
+        });
+      if (!anotherUserSocketInRoom) {
+        socket.to(roomId).emit('music:peer_left', { userId: disconnectedUserId });
+      }
+    }
   });
 
   socket.on('disconnect', () => {
-    if (socket.data.call) finishCall(socket.data.call, socket, 'call:ended');
+    if (socket.data.call) finishCall(socket.data.call, 'call:ended', 'disconnected');
     removeSocketPresence(socket);
   });
 });

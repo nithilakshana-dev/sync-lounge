@@ -4,6 +4,42 @@ import { getErrorMessage, logClientError, requestJson } from '../lib/api';
 
 const REACTION_EMOJIS = ['👍', '❤️', '😂', '🔥'];
 
+function messageAliases(message) {
+  return [
+    message.id,
+    message.clientTempId,
+    message.client_temp_id,
+    message.tempId,
+  ]
+    .filter((value) => value !== undefined && value !== null && value !== '')
+    .map(String);
+}
+
+function mergeMessages(existing, incoming) {
+  const merged = [...existing];
+  const aliasIndexes = new Map();
+  merged.forEach((message, index) => {
+    messageAliases(message).forEach((alias) => aliasIndexes.set(alias, index));
+  });
+
+  incoming.forEach((message) => {
+    const aliases = messageAliases(message);
+    const existingIndex = aliases
+      .map((alias) => aliasIndexes.get(alias))
+      .find((index) => index !== undefined);
+    if (existingIndex === undefined) {
+      const index = merged.push(message) - 1;
+      aliases.forEach((alias) => aliasIndexes.set(alias, index));
+    } else {
+      merged[existingIndex] = { ...merged[existingIndex], ...message };
+      messageAliases(merged[existingIndex]).forEach((alias) =>
+        aliasIndexes.set(alias, existingIndex)
+      );
+    }
+  });
+  return merged;
+}
+
 export default function ChatBox({
   currentUser,
   activePeer,
@@ -16,50 +52,64 @@ export default function ChatBox({
   activeTheme = 'dark',
 }) {
   const [messages, setMessages] = useState([]);
+  const [historyStatus, setHistoryStatus] = useState('loading');
+  const [historyError, setHistoryError] = useState('');
   const [text, setText] = useState('');
   const [peerTyping, setPeerTyping] = useState(false);
-  const [historyError, setHistoryError] = useState(null);
   const [sendError, setSendError] = useState('');
   const [retryPayload, setRetryPayload] = useState(null);
   const [replyTo, setReplyTo] = useState(null);
   const [messageReactions, setMessageReactions] = useState({});
   const [sending, setSending] = useState(false);
   const bottomRef = useRef(null);
+  const messagesContainerRef = useRef(null);
+  const shouldAutoScrollRef = useRef(true);
   const typingTimeoutRef = useRef(null);
   const peerTypingTimeoutRef = useRef(null);
+  const retryHistoryRef = useRef(null);
+  const receivedLiveMessageRef = useRef(false);
 
   useEffect(() => {
     if (!currentUser || !activePeer) return;
 
-    const controller = new AbortController();
-    const fetchHistory = (signal) =>
+    let controller = new AbortController();
+    receivedLiveMessageRef.current = false;
+    const fetchHistory = (signal) => {
+      setHistoryStatus('loading');
+      setHistoryError('');
       requestJson(
         `${apiUrl}/api/messages/${currentUser.id}/${activePeer.id}`,
         { signal },
         { context: 'api' }
       )
         .then((data) => {
-          const history = Array.isArray(data) ? data : [];
-          setMessages((previous) => {
-            const historyIds = new Set(history.map((message) => String(message.id)));
-            return [
-              ...history,
-              ...previous.filter((message) => !historyIds.has(String(message.id))),
-            ];
-          });
-          setHistoryError(null);
+          if (!Array.isArray(data)) {
+            throw new Error('Message history returned an invalid response.');
+          }
+          const history = data;
+          setMessages((previous) => mergeMessages(previous, history));
+          setHistoryStatus(
+            history.length > 0 || receivedLiveMessageRef.current ? 'loaded' : 'empty'
+          );
         })
         .catch((error) => {
           if (!signal?.aborted) {
-            setHistoryError({
-              peerId: activePeer.id,
-              message: getErrorMessage(error, 'api'),
-              retry: () => fetchHistory(),
-            });
+            setHistoryStatus('error');
+            setHistoryError(getErrorMessage(error, 'api'));
           }
         });
+    };
     fetchHistory(controller.signal);
-    return () => controller.abort();
+    const retryHistory = () => {
+      controller.abort();
+      controller = new AbortController();
+      fetchHistory(controller.signal);
+    };
+    retryHistoryRef.current = retryHistory;
+    return () => {
+      controller.abort();
+      retryHistoryRef.current = null;
+    };
   }, [currentUser, activePeer, apiUrl]);
 
   useEffect(() => {
@@ -69,9 +119,9 @@ export default function ChatBox({
         (msg.sender_id === activePeer.id && msg.receiver_id === currentUser.id);
 
       if (isRelevant) {
-        setMessages((prev) =>
-          prev.some((m) => m.id === msg.id) ? prev : [...prev, msg]
-        );
+        receivedLiveMessageRef.current = true;
+        setMessages((previous) => mergeMessages(previous, [msg]));
+        setHistoryStatus((status) => status === 'empty' ? 'loaded' : status);
       }
     };
 
@@ -127,8 +177,17 @@ export default function ChatBox({
   }, [socket, currentUser.id, activePeer.id]);
 
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
+    if (shouldAutoScrollRef.current) {
+      bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
+    }
   }, [messages, peerTyping]);
+
+  const handleMessagesScroll = () => {
+    const container = messagesContainerRef.current;
+    if (!container) return;
+    shouldAutoScrollRef.current =
+      container.scrollHeight - container.scrollTop - container.clientHeight < 80;
+  };
 
   const handleInputChange = (e) => {
     const nextText = e.target.value;
@@ -174,6 +233,7 @@ export default function ChatBox({
         senderId: currentUser.id,
         receiverId: activePeer.id,
         content: cleanContent,
+        clientTempId: `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`,
         replyTo: quotedMessage
           ? {
               id: quotedMessage.id,
@@ -337,28 +397,36 @@ export default function ChatBox({
         </p>
       </header>
 
-      <div className="min-h-0 flex-1 overflow-y-auto p-4 sm:p-6 space-y-3">
-        {historyError?.peerId === activePeer.id && (
-          <div role="alert" className="rounded-lg bg-red-950/70 p-3 text-xs text-red-300">
-            <p>{historyError.message}</p>
-            {historyError.retry && (
-              <button
-                type="button"
-                onClick={historyError.retry}
-                className="mt-1 font-semibold underline underline-offset-2"
-              >
-                Retry
-              </button>
-            )}
+      <div
+        ref={messagesContainerRef}
+        onScroll={handleMessagesScroll}
+        className="min-h-0 flex-1 overflow-y-auto p-4 sm:p-6 space-y-3"
+      >
+        {historyStatus === 'loading' && (
+          <div role="status" className="flex items-center justify-center gap-2 py-4 text-xs text-zinc-400">
+            <span className="h-3.5 w-3.5 animate-spin rounded-full border-2 border-zinc-600 border-t-emerald-400" />
+            Loading messages...
           </div>
         )}
-        {messages.length === 0 ? (
+        {historyStatus === 'error' && (
+          <div role="alert" className="rounded-lg bg-red-950/70 p-3 text-xs text-red-300">
+            <p>{historyError}</p>
+            <button
+              type="button"
+              onClick={() => retryHistoryRef.current?.()}
+              className="mt-1 font-semibold underline underline-offset-2"
+            >
+              Retry
+            </button>
+          </div>
+        )}
+        {historyStatus === 'empty' && messages.length === 0 ? (
           <div className="h-full flex flex-col items-center justify-center text-zinc-500 text-xs">
             <Radio className="w-6 h-6 mb-2 opacity-40" />
             Say hello to {activePeer.username}!
           </div>
-        ) : (
-          messages.map((msg) => {
+        ) : null}
+        {messages.map((msg) => {
             const isMine = msg.sender_id === currentUser.id;
             return (
               <div
@@ -418,8 +486,7 @@ export default function ChatBox({
                 </div>
               </div>
             );
-          })
-        )}
+          })}
         <div ref={bottomRef} />
       </div>
 

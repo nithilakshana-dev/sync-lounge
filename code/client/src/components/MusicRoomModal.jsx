@@ -52,7 +52,7 @@ export default function MusicRoomModal({
   const playerTrackIdRef = useRef(null);
   const pendingPlaybackRef = useRef(null);
   const currentTrack = queue[currentIndex] || null;
-  const isHost = String(currentUser.id).toLowerCase() === hostUserId;
+  const isHost = String(currentUser.id).toLowerCase() === String(hostUserId || '').toLowerCase();
   const livePropsRef = useRef({ currentUser, peerUser, socket, onLeave });
 
   useEffect(() => {
@@ -205,6 +205,7 @@ export default function MusicRoomModal({
     const handleConnected = () => joinRoom();
     const handleDisconnected = () => setJoined(false);
     const handlePeerLeft = () => {
+      activeSocket.emit('music:leave', { roomId });
       alert(`${livePropsRef.current.peerUser?.username || 'Your friend'} left the Music Room.`);
       livePropsRef.current.onLeave();
     };
@@ -242,6 +243,29 @@ export default function MusicRoomModal({
       pendingPlaybackRef.current = null;
     };
   }, [roomId]);
+
+  useEffect(() => {
+    if (!joined) return undefined;
+    let previousTime = playerRef.current?.getCurrentTime?.() || 0;
+    let previousAt = Date.now();
+    const timer = setInterval(() => {
+      const player = playerRef.current;
+      if (!playerReadyRef.current || !player) return;
+      const now = Date.now();
+      const currentTime = Math.max(0, Number(player.getCurrentTime?.()) || 0);
+      const expectedTime = previousTime + (isPlaying ? (now - previousAt) / 1000 : 0);
+      if (Math.abs(currentTime - expectedTime) > 2.5) {
+        socket.emit('music:control', {
+          roomId,
+          action: 'seek',
+          currentTime,
+        });
+      }
+      previousTime = currentTime;
+      previousAt = now;
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [joined, isHost, isPlaying, roomId, socket, currentTrack?.id]);
 
   const handleAddTrack = (e) => {
     e.preventDefault();
