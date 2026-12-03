@@ -18,6 +18,79 @@ const fallbackMessages = {
   api: 'Sync Lounge could not complete that request. Please try again.',
 };
 
+const telemetryEvents = new Set([
+  'api.request',
+  'search.failed',
+  'socket.disconnect',
+  'call.setup_failed',
+  'call.duration',
+  'room.sync_error',
+  'component.error',
+]);
+const telemetryContexts = new Set([
+  'api',
+  'auth',
+  'guest',
+  'search',
+  'message',
+  'call',
+  'music',
+  'realtime',
+  'turn',
+]);
+
+function classifyTelemetryReason(value) {
+  const error = value && typeof value === 'object' ? value : null;
+  if (error?.code === 'TIMEOUT') return 'timeout';
+  if (error?.code === 'NETWORK') return 'network';
+  if (error?.name === 'AbortError') return 'aborted';
+  if (error?.name === 'NotAllowedError' || error?.name === 'PermissionDeniedError') {
+    return 'permission_denied';
+  }
+  if (value === 'timed-out') return 'timeout';
+  if (Number(error?.status) >= 500) return 'http_5xx';
+  if (Number(error?.status) >= 400) return 'http_4xx';
+  if (
+    typeof value === 'string' &&
+    [
+      'timeout',
+      'network',
+      'aborted',
+      'permission_denied',
+      'declined',
+      'cancelled',
+      'failed',
+      'unavailable',
+    ].includes(value)
+  ) {
+    return value;
+  }
+  return 'unknown';
+}
+
+export function recordClientTelemetry(event, details = {}) {
+  const record = {
+    event: telemetryEvents.has(event) ? event : 'component.error',
+    timestamp: new Date().toISOString(),
+  };
+  if (telemetryContexts.has(details.context)) record.context = details.context;
+  if (Number.isFinite(details.durationMs)) {
+    record.durationMs = Math.max(0, Math.min(Math.round(details.durationMs), 86_400_000));
+  }
+  if (Number.isInteger(details.status) && details.status >= 0 && details.status <= 599) {
+    record.status = details.status;
+  }
+  if (['success', 'failure'].includes(details.outcome)) record.outcome = details.outcome;
+  if (details.reason !== undefined || details.error) {
+    const classifiedReason = classifyTelemetryReason(details.error || details.reason);
+    record.reason = classifiedReason === 'unknown'
+      ? classifyTelemetryReason({ status: details.status })
+      : classifiedReason;
+  }
+  console.info('[SyncLounge:telemetry]', JSON.stringify(record));
+  return record;
+}
+
 const safeHttpMessage = (status, context, responseMessage) => {
   if (status === 401 && context === 'auth') {
     return 'Invalid username or password.';
@@ -74,6 +147,7 @@ export async function requestJson(
   options = {},
   { context = 'api', timeoutMs = 12000, slowMs = 3000, onSlow, silent = false } = {}
 ) {
+  const startedAt = Date.now();
   const { signal: externalSignal, ...fetchOptions } = options;
   const controller = new AbortController();
   const timeoutError = new ApiError(
@@ -97,6 +171,7 @@ export async function requestJson(
       ...fetchOptions,
       signal: controller.signal,
     });
+    const status = response.status;
     let payload;
     try {
       payload = await response.json();
@@ -114,6 +189,12 @@ export async function requestJson(
         { status: response.status, code: 'HTTP_ERROR' }
       );
     }
+    recordClientTelemetry('api.request', {
+      context,
+      durationMs: Date.now() - startedAt,
+      status,
+      outcome: 'success',
+    });
     return payload;
   } catch (error) {
     if (externalSignal?.aborted) throw error;
@@ -126,6 +207,22 @@ export async function requestJson(
           code: 'NETWORK',
         });
 
+    recordClientTelemetry('api.request', {
+      context,
+      durationMs: Date.now() - startedAt,
+      status: requestError.status || 0,
+      outcome: 'failure',
+      error: requestError,
+    });
+    if (context === 'search') {
+      recordClientTelemetry('search.failed', {
+        context,
+        durationMs: Date.now() - startedAt,
+        status: requestError.status || 0,
+        outcome: 'failure',
+        reason: requestError,
+      });
+    }
     if (!silent && (requestError.code !== 'HTTP_ERROR' || requestError.status >= 500)) {
       logClientError(context, requestError);
     }

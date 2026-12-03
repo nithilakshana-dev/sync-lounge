@@ -8,7 +8,7 @@ import {
   LogOut,
   Radio,
 } from 'lucide-react';
-import { getErrorMessage, logClientError } from '../lib/api';
+import { getErrorMessage, logClientError, recordClientTelemetry } from '../lib/api';
 
 const DEFAULT_TRACK = {
   id: 'default-1',
@@ -144,6 +144,11 @@ export default function MusicRoomModal({
       const fail = (failure) => {
         if (disposed) return;
         logClientError('music-join', failure);
+        recordClientTelemetry('room.sync_error', {
+          context: 'music',
+          error: failure,
+          outcome: 'failure',
+        });
         setJoinError(getErrorMessage(failure, 'music'));
         setJoined(false);
         setJoining(false);
@@ -335,6 +340,11 @@ export default function MusicRoomModal({
         if (timeoutError || response?.error) {
           const failure = timeoutError || new Error(response.error);
           logClientError('music-queue-add', failure);
+          recordClientTelemetry('room.sync_error', {
+            context: 'music',
+            error: failure,
+            outcome: 'failure',
+          });
           setError(getErrorMessage(failure, 'music'));
           return;
         }

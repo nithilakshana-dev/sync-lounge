@@ -64,6 +64,38 @@ if (process.env.NODE_ENV !== 'test') {
   }));
 }
 app.use(express.json({ limit: '100kb' }));
+app.use((req, res, next) => {
+  const startedAt = Date.now();
+  const context = req.path.startsWith('/api/users/search')
+    ? 'search'
+    : req.path.startsWith('/api/auth/')
+    ? 'auth'
+    : req.path.startsWith('/api/turn-credentials')
+    ? 'turn'
+    : 'api';
+  res.once('finish', () => {
+    const durationMs = Date.now() - startedAt;
+    const outcome = res.statusCode < 400 ? 'success' : 'failure';
+    const reason = res.statusCode >= 500 ? 'http_5xx' : res.statusCode >= 400 ? 'http_4xx' : undefined;
+    recordServerTelemetry('api.request', {
+      context,
+      durationMs,
+      status: res.statusCode,
+      outcome,
+      reason,
+    });
+    if (context === 'search' && outcome === 'failure') {
+      recordServerTelemetry('search.failed', {
+        context,
+        durationMs,
+        status: res.statusCode,
+        outcome,
+        reason,
+      });
+    }
+  });
+  next();
+});
 
 const FALLBACK_ICE_SERVERS = [
   { urls: 'stun:stun.l.google.com:19302' },
@@ -171,6 +203,50 @@ function sanitizeErrorMessage(message) {
 function logServerError(context, error) {
   const err = { message: sanitizeErrorMessage(error?.message) };
   console.error('[SyncLounge]', context, err.message);
+}
+
+const telemetryEvents = new Set([
+  'api.request',
+  'search.failed',
+  'socket.disconnect',
+  'call.setup_failed',
+  'call.setup',
+  'call.duration',
+  'room.sync_error',
+]);
+const telemetryContexts = new Set(['api', 'auth', 'search', 'turn']);
+const telemetryReasons = new Set([
+  'accepted',
+  'busy',
+  'cancelled',
+  'declined',
+  'disconnected',
+  'failed',
+  'hangup',
+  'http_4xx',
+  'http_5xx',
+  'offline',
+  'timeout',
+  'unknown',
+  'unavailable',
+]);
+
+function recordServerTelemetry(event, details = {}) {
+  const record = {
+    event: telemetryEvents.has(event) ? event : 'api.request',
+    timestamp: new Date().toISOString(),
+  };
+  if (telemetryContexts.has(details.context)) record.context = details.context;
+  if (Number.isFinite(details.durationMs)) {
+    record.durationMs = Math.max(0, Math.min(Math.round(details.durationMs), 86_400_000));
+  }
+  if (Number.isInteger(details.status) && details.status >= 0 && details.status <= 599) {
+    record.status = details.status;
+  }
+  if (['success', 'failure'].includes(details.outcome)) record.outcome = details.outcome;
+  if (telemetryReasons.has(details.reason)) record.reason = details.reason;
+  console.info('[SyncLounge:telemetry]', JSON.stringify(record));
+  return record;
 }
 
 function sendInternalError(res, context, error) {
@@ -291,6 +367,18 @@ function finishCall(call, event, reason) {
   call.caller.emit(event, payload);
   call.callee.emit(event, payload);
   logCallEvent(call, event, reason);
+  if (call.connectedAt) {
+    recordServerTelemetry('call.duration', {
+      durationMs: Date.now() - call.connectedAt,
+      outcome: 'success',
+    });
+  } else {
+    recordServerTelemetry('call.setup_failed', {
+      durationMs: Date.now() - call.startedAt,
+      outcome: 'failure',
+      reason,
+    });
+  }
 }
 
 function removeSocketPresence(socket) {
@@ -794,12 +882,18 @@ io.on('connection', (socket) => {
 
   // Bind each call to the two sockets that actually own its media peers.
   socket.on('call:initiate', ({ callId, caller, receiverId, isVideo } = {}) => {
+    const setupStartedAt = Date.now();
     const unavailable = (message, reason = 'unavailable') => {
       logCallEvent({
         id: callId,
         caller: socket,
         callee: { userId: receiverId },
       }, 'call:unavailable', reason);
+      recordServerTelemetry('call.setup_failed', {
+        durationMs: Date.now() - setupStartedAt,
+        outcome: 'failure',
+        reason,
+      });
       socket.emit('call:unavailable', { callId, reason: message });
     };
     if (typeof callId !== 'string' || callId.length > 128 ||
@@ -831,6 +925,7 @@ io.on('connection', (socket) => {
       callerPeerId: socket.data.peerId,
       accepted: false,
       finished: false,
+      startedAt: setupStartedAt,
     };
     socket.data.call = callee.data.call = call;
     call.timeout = setTimeout(() => finishCall(call, 'call:timed-out', 'timeout'), CALL_RING_TIMEOUT_MS);
@@ -856,6 +951,19 @@ io.on('connection', (socket) => {
     logCallEvent(call, 'call:accepted', 'accepted');
     socket.emit('call:accepted', { callId, peerId: call.callerPeerId });
     call.caller.emit('call:accepted', { callId, peerId });
+  });
+
+  socket.on('call:connected', ({ callId } = {}) => {
+    const call = socket.data.call;
+    if (typeof callId !== 'string' || call?.id !== callId || !call.accepted) return;
+    if (!call.connectedAt) {
+      call.connectedAt = Date.now();
+      recordServerTelemetry('call.setup', {
+        durationMs: call.connectedAt - call.startedAt,
+        outcome: 'success',
+        reason: 'accepted',
+      });
+    }
   });
 
   socket.on('call:reject', ({ callId } = {}) => {
@@ -1001,6 +1109,10 @@ io.on('connection', (socket) => {
       acknowledgeRequest({ ok: true });
     } catch (error) {
       logServerError('music-join', error);
+      recordServerTelemetry('room.sync_error', {
+        outcome: 'failure',
+        reason: 'unknown',
+      });
       acknowledgeRequest({ error: 'Music room could not be joined.' });
     }
   });
@@ -1107,7 +1219,18 @@ io.on('connection', (socket) => {
     }
   });
 
-  socket.on('disconnect', () => {
+  socket.on('disconnect', (reason) => {
+    const safeReason = new Set([
+      'client namespace disconnect',
+      'ping timeout',
+      'server namespace disconnect',
+      'transport close',
+      'transport error',
+    ]).has(reason) ? 'disconnected' : 'unknown';
+    recordServerTelemetry('socket.disconnect', {
+      outcome: 'failure',
+      reason: safeReason,
+    });
     if (socket.data.call) finishCall(socket.data.call, 'call:ended', 'disconnected');
     removeSocketPresence(socket);
   });

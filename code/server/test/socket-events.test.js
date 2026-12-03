@@ -114,6 +114,73 @@ test('read receipts relay to the message sender from the authenticated reader so
   });
 });
 
+test('message sends persist and relay replies with client IDs to both sessions', async () => {
+  const sender = await connectUser('qa-message-sender', 'Sender');
+  const recipient = await connectUser('qa-message-recipient', 'Recipient');
+  const originalFetch = globalThis.fetch;
+  const persisted = [];
+  globalThis.fetch = async (input, options = {}) => {
+    const url = new URL(String(input));
+    if (url.pathname.endsWith('/messages') && options.method === 'POST') {
+      const [message] = JSON.parse(options.body);
+      persisted.push(message);
+      return new Response(JSON.stringify({
+        id: 'qa-message-saved',
+        ...message,
+        created_at: new Date().toISOString(),
+      }), {
+        status: 201,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+    if (url.pathname.endsWith('/users')) {
+      return new Response(JSON.stringify([
+        { id: sender.id, username: sender.username, tag_code: '1001', full_handle: 'Sender#1001' },
+        { id: recipient.id, username: recipient.username, tag_code: '1002', full_handle: 'Recipient#1002' },
+      ]), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+    return originalFetch(input, options);
+  };
+
+  try {
+    const sentToSender = waitForEvent(sender.client, 'dm:receive');
+    const sentToRecipient = waitForEvent(recipient.client, 'dm:receive');
+    const contactForSender = waitForEvent(sender.client, 'dm:incoming_contact');
+    const contactForRecipient = waitForEvent(recipient.client, 'dm:incoming_contact');
+    const response = await acknowledge(sender.client, 'dm:send', {
+      senderId: sender.id,
+      receiverId: recipient.id,
+      content: 'A reply from integration',
+      clientTempId: 'client-temp-qa-1',
+      replyTo: {
+        id: 'qa-source-message',
+        sender_id: recipient.id,
+        content: 'Quoted message content',
+      },
+    });
+
+    assert.deepEqual(response, { ok: true });
+    const senderCopy = await sentToSender;
+    const recipientCopy = await sentToRecipient;
+    assert.deepEqual(senderCopy, recipientCopy);
+    assert.equal(senderCopy.id, 'qa-message-saved');
+    assert.equal(senderCopy.clientTempId, 'client-temp-qa-1');
+    assert.deepEqual(senderCopy.replyTo, {
+      id: 'qa-source-message',
+      sender_id: recipient.id,
+      content: 'Quoted message content',
+    });
+    assert.equal(persisted[0].content, 'A reply from integration');
+    assert.equal((await contactForSender).lastMessage, 'A reply from integration');
+    assert.equal((await contactForRecipient).lastMessage, 'A reply from integration');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
 test('one of multiple active sockets disconnecting does not mark the user offline', async () => {
   const observer = await connectUser('qa-observer', 'Observer');
   const firstTab = await connectUser('qa-multi-tab', 'MultiTab');
@@ -220,6 +287,10 @@ test('music queue and playback state are restored after a user reconnects', asyn
   const removedState = await removeUpdate;
   assert.equal(removedState.queue.length, 1);
   assert.equal(removedState.currentIndex, 0);
+
+  const peerLeftOnLeave = waitForEvent(host.client, 'music:peer_left');
+  reconnectedGuest.client.emit('music:leave', { roomId });
+  assert.deepEqual(await peerLeftOnLeave, { userId: guest.id });
 });
 
 test('music invitations deduplicate, decline, and allow a fresh invitation', async () => {
@@ -260,6 +331,38 @@ test('music invitations deduplicate, decline, and allow a fresh invitation', asy
   });
 });
 
+test('music invitations expire and permit a fresh invite for the same room', async (t) => {
+  const host = await connectUser('qa-invite-expire-host', 'Host');
+  const guest = await connectUser('qa-invite-expire-guest', 'Guest');
+  const roomId = `qa-invite-expire-room-${Date.now()}`;
+  const invitation = {
+    host: { id: host.id, username: host.username },
+    receiverId: guest.id,
+    roomId,
+  };
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+
+  try {
+    const firstInvitePromise = waitForEvent(guest.client, 'music:invited');
+    host.client.emit('music:invite', invitation);
+    const firstInvite = await firstInvitePromise;
+    const expired = waitForEvent(guest.client, 'music:invite_expired', 70_000);
+    t.mock.timers.tick(60_000);
+    assert.equal((await expired).invitationId, firstInvite.invitationId);
+
+    const nextInvitePromise = waitForEvent(guest.client, 'music:invited');
+    host.client.emit('music:invite', invitation);
+    const nextInvite = await nextInvitePromise;
+    assert.notEqual(nextInvite.invitationId, firstInvite.invitationId);
+    await acknowledge(guest.client, 'music:decline', {
+      invitationId: nextInvite.invitationId,
+      roomId,
+    });
+  } finally {
+    t.mock.timers.reset();
+  }
+});
+
 test('call cancellation is delivered to both connected peers', async () => {
   const caller = await connectUser('qa-call-sender', 'Caller');
   const recipient = await connectUser('qa-call-recipient', 'Recipient');
@@ -278,4 +381,105 @@ test('call cancellation is delivered to both connected peers', async () => {
   caller.client.emit('call:end', { callId });
   assert.equal((await callerCancelled).callId, callId);
   assert.equal((await recipientCancelled).callId, callId);
+});
+
+test('accepted calls signal media readiness and clean up both peers on hangup', async () => {
+  const caller = await connectUser('qa-call-lifecycle-caller', 'Caller');
+  const recipient = await connectUser('qa-call-lifecycle-recipient', 'Recipient');
+  const callId = 'qa-call-lifecycle';
+  const originalInfo = console.info;
+  const telemetry = [];
+  console.info = (...args) => telemetry.push(args);
+
+  try {
+    const incoming = waitForEvent(recipient.client, 'call:incoming');
+    caller.client.emit('call:initiate', {
+      callId,
+      caller: { id: caller.id, username: caller.username },
+      receiverId: recipient.id,
+      isVideo: false,
+    });
+    assert.equal((await incoming).callId, callId);
+
+    const acceptedByCaller = waitForEvent(caller.client, 'call:accepted');
+    const acceptedByRecipient = waitForEvent(recipient.client, 'call:accepted');
+    recipient.client.emit('call:accepted', {
+      callId,
+      to: caller.id,
+      peerId: `peer-${recipient.id}`,
+    });
+    assert.equal((await acceptedByCaller).peerId, `peer-${recipient.id}`);
+    assert.equal((await acceptedByRecipient).peerId, `peer-${caller.id}`);
+
+    caller.client.emit('call:connected', { callId });
+    const callerEnded = waitForEvent(caller.client, 'call:ended');
+    const recipientEnded = waitForEvent(recipient.client, 'call:ended');
+    caller.client.emit('call:end', { callId });
+    assert.equal((await callerEnded).callId, callId);
+    assert.equal((await recipientEnded).callId, callId);
+
+    const records = telemetry
+      .filter(([prefix]) => prefix === '[SyncLounge:telemetry]')
+      .map(([, value]) => JSON.parse(value));
+    assert.ok(records.some((record) => record.event === 'call.setup'));
+    assert.ok(records.some((record) => record.event === 'call.duration'));
+  } finally {
+    console.info = originalInfo;
+  }
+});
+
+test('declining an incoming call notifies both connected peers', async () => {
+  const caller = await connectUser('qa-call-decline-caller', 'Caller');
+  const recipient = await connectUser('qa-call-decline-recipient', 'Recipient');
+  const callId = 'qa-call-decline';
+  const incoming = waitForEvent(recipient.client, 'call:incoming');
+  caller.client.emit('call:initiate', {
+    callId,
+    caller: { id: caller.id, username: caller.username },
+    receiverId: recipient.id,
+    isVideo: true,
+  });
+  assert.equal((await incoming).callId, callId);
+
+  const callerDeclined = waitForEvent(caller.client, 'call:rejected');
+  const recipientDeclined = waitForEvent(recipient.client, 'call:rejected');
+  recipient.client.emit('call:reject', { callId });
+  assert.equal((await callerDeclined).callId, callId);
+  assert.equal((await recipientDeclined).callId, callId);
+});
+
+test('unanswered calls time out for both peers and release their call state', async (t) => {
+  const caller = await connectUser('qa-call-timeout-caller', 'Caller');
+  const recipient = await connectUser('qa-call-timeout-recipient', 'Recipient');
+  const callId = 'qa-call-timeout';
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+
+  try {
+    const incoming = waitForEvent(recipient.client, 'call:incoming');
+    caller.client.emit('call:initiate', {
+      callId,
+      caller: { id: caller.id, username: caller.username },
+      receiverId: recipient.id,
+      isVideo: false,
+    });
+    assert.equal((await incoming).callId, callId);
+
+    const callerTimedOut = waitForEvent(caller.client, 'call:timed-out', 40_000);
+    const recipientTimedOut = waitForEvent(recipient.client, 'call:timed-out', 40_000);
+    t.mock.timers.tick(35_000);
+    assert.deepEqual(await callerTimedOut, { callId, reason: 'timeout' });
+    assert.deepEqual(await recipientTimedOut, { callId, reason: 'timeout' });
+
+    const secondIncoming = waitForEvent(recipient.client, 'call:incoming');
+    caller.client.emit('call:initiate', {
+      callId: 'qa-call-timeout-retry',
+      caller: { id: caller.id, username: caller.username },
+      receiverId: recipient.id,
+      isVideo: false,
+    });
+    assert.equal((await secondIncoming).callId, 'qa-call-timeout-retry');
+    recipient.client.emit('call:reject', { callId: 'qa-call-timeout-retry' });
+  } finally {
+    t.mock.timers.reset();
+  }
 });

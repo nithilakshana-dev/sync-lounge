@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useCallback } from 'react';
+import { useState, useEffect, useRef, useCallback, useReducer } from 'react';
 import { io } from 'socket.io-client';
 import Peer from 'peerjs';
 import {
@@ -13,11 +13,22 @@ import {
   User,
   LoaderCircle,
 } from 'lucide-react';
+import ErrorBoundary from './components/ErrorBoundary';
 import ChatBox from './components/ChatBox';
 import ProfileModal from './components/ProfileModal';
 import CallOverlay from './components/CallOverlay';
 import MusicRoomModal from './components/MusicRoomModal';
-import { getErrorMessage, logClientError, requestJson } from './lib/api';
+import {
+  getErrorMessage,
+  logClientError,
+  recordClientTelemetry,
+  requestJson,
+} from './lib/api';
+import {
+  callLifecycleReducer,
+  musicInvitationReducer,
+  searchStateReducer,
+} from './lib/stateMachines';
 
 const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:5000';
 const normalizeUserId = (id) => String(id).toLowerCase();
@@ -168,7 +179,7 @@ export default function App() {
 
   const [onlineUserIds, setOnlineUserIds] = useState([]);
   const [searchHandle, setSearchHandle] = useState('');
-  const [searchState, setSearchState] = useState({
+  const [searchState, setSearchState] = useReducer(searchStateReducer, {
     status: 'idle',
     query: '',
     error: '',
@@ -208,7 +219,7 @@ export default function App() {
     quickStartDismissedFor !== userId &&
     localStorage.getItem(`synclounge_onboarding_dismissed_${userId}`) !== 'true'
   );
-  const [callState, setCallState] = useState('idle');
+  const [callState, setCallState] = useReducer(callLifecycleReducer, 'idle');
   const [callFeedback, setCallFeedback] = useState('');
   const [callRemoteUser, setCallRemoteUser] = useState(null);
   const [isVideoCall, setIsVideoCall] = useState(false);
@@ -219,7 +230,10 @@ export default function App() {
   // Phase 4: Music Room States
   const [musicRoomId, setMusicRoomId] = useState(null);
   const [musicPeer, setMusicPeer] = useState(null);
-  const [incomingMusicInvite, setIncomingMusicInvite] = useState(null);
+  const [incomingMusicInvite, setIncomingMusicInvite] = useReducer(
+    musicInvitationReducer,
+    null
+  );
   const musicInviteDialogRef = useRef(null);
 
   useEffect(() => {
@@ -238,7 +252,7 @@ export default function App() {
           invitationId: incomingMusicInvite.invitationId,
           roomId: incomingMusicInvite.roomId,
         });
-        setIncomingMusicInvite(null);
+        setIncomingMusicInvite({ type: 'clear' });
         return;
       }
       if (event.key !== 'Tab') return;
@@ -264,7 +278,7 @@ export default function App() {
       document.removeEventListener('keydown', handleDialogKeyDown);
       if (previousFocus instanceof HTMLElement) previousFocus.focus();
     };
-  }, [incomingMusicInvite, socket]);
+  }, [incomingMusicInvite]);
 
   useEffect(() => {
     requestJson(
@@ -277,6 +291,13 @@ export default function App() {
   const reportAppError = (context, error, retry) => {
     if (!error?.status && !['NETWORK', 'TIMEOUT'].includes(error?.code)) {
       logClientError(context, error);
+    }
+    if (context === 'music') {
+      recordClientTelemetry('room.sync_error', {
+        context: 'music',
+        error,
+        outcome: 'failure',
+      });
     }
     setAppError({
       context,
@@ -349,6 +370,22 @@ export default function App() {
   const cleanupCall = (terminalState = 'idle', feedback = '') => {
     const call = callRef.current;
     callRef.current = null;
+    if (call && terminalState !== 'idle') {
+      if (call.connectedAt) {
+        recordClientTelemetry('call.duration', {
+          context: 'call',
+          durationMs: Date.now() - call.connectedAt,
+          outcome: 'success',
+        });
+      } else {
+        recordClientTelemetry('call.setup_failed', {
+          context: 'call',
+          durationMs: Date.now() - call.startedAt,
+          outcome: 'failure',
+          reason: terminalState,
+        });
+      }
+    }
     clearTimeout(exitTimerRef.current);
     clearTimeout(call?.retryTimer);
     clearTimeout(call?.failureTimer);
@@ -393,6 +430,10 @@ export default function App() {
       call.hasRemoteTracks = true;
       clearTimeout(call.failureTimer);
       setRemoteStream(stream);
+      if (!call.connectedAt) {
+        call.connectedAt = Date.now();
+        socket.emit('call:connected', { callId: call.id });
+      }
       setCallState('connected');
     });
     mediaCall.on('close', () => {
@@ -507,8 +548,13 @@ export default function App() {
       socket.emit('get-online-users');
     };
     const handleDisconnect = (reason) => {
+      recordClientTelemetry('socket.disconnect', {
+        context: 'realtime',
+        outcome: 'failure',
+        reason,
+      });
       if (callRef.current) finishCallLocally('failed', 'Call service disconnected.');
-      setIncomingMusicInvite(null);
+      setIncomingMusicInvite({ type: 'clear' });
       reportAppError(
         'realtime',
         new Error(reason || 'Realtime connection interrupted'),
@@ -603,7 +649,12 @@ export default function App() {
         return;
       }
       clearTimeout(exitTimerRef.current);
-      callRef.current = { id: callId, phase: 'incoming', remotePeerId: peerId };
+      callRef.current = {
+        id: callId,
+        phase: 'incoming',
+        remotePeerId: peerId,
+        startedAt: Date.now(),
+      };
       setCallRemoteUser(caller);
       setIsVideoCall(isVideo);
       setCallState('incoming');
@@ -669,17 +720,16 @@ export default function App() {
     });
 
     socket.on('music:invited', ({ invitationId, host, roomId }) => {
-      setIncomingMusicInvite({ invitationId, host, roomId });
+      setIncomingMusicInvite({
+        type: 'receive',
+        invitation: { invitationId, host, roomId },
+      });
     });
     socket.on('music:invite_expired', ({ invitationId }) => {
-      setIncomingMusicInvite((current) =>
-        current?.invitationId === invitationId ? null : current
-      );
+      setIncomingMusicInvite({ type: 'dismiss', invitationId });
     });
     socket.on('music:invite_cancelled', ({ invitationId }) => {
-      setIncomingMusicInvite((current) =>
-        current?.invitationId === invitationId ? null : current
-      );
+      setIncomingMusicInvite({ type: 'dismiss', invitationId });
     });
     const handleMusicUnavailable = ({ reason }) => {
       reportAppError(
@@ -753,7 +803,12 @@ export default function App() {
   const handleStartCall = async (withVideo) => {
     if (!activePeer || callRef.current) return;
     clearTimeout(exitTimerRef.current);
-    const call = { id: crypto.randomUUID(), phase: 'requesting-permission', isVideo: withVideo };
+    const call = {
+      id: crypto.randomUUID(),
+      phase: 'requesting-permission',
+      isVideo: withVideo,
+      startedAt: Date.now(),
+    };
     callRef.current = call;
     setCallRemoteUser(activePeer);
     setIsVideoCall(withVideo);
@@ -852,13 +907,13 @@ export default function App() {
           reportAppError(
             'music',
             timeoutError || new Error(response.error),
-            () => setIncomingMusicInvite(invite)
+            () => setIncomingMusicInvite({ type: 'receive', invitation: invite })
           );
           return;
         }
         setMusicPeer(invite.host);
         setMusicRoomId(response.roomId);
-        setIncomingMusicInvite(null);
+        setIncomingMusicInvite({ type: 'clear' });
       }
     );
   };
@@ -869,7 +924,7 @@ export default function App() {
       invitationId: incomingMusicInvite.invitationId,
       roomId: incomingMusicInvite.roomId,
     });
-    setIncomingMusicInvite(null);
+    setIncomingMusicInvite({ type: 'clear' });
   };
 
   const runAuthAction = async (action, context) => {
@@ -1585,18 +1640,20 @@ export default function App() {
         className={`flex-1 min-w-0 min-h-0 flex flex-col ${activePeer ? 'flex' : 'hidden md:flex'}`}
       >
         {activePeer ? (
-          <ChatBox
-            key={activePeer.id}
-            currentUser={currentUser}
-            activePeer={activePeer}
-            isPeerOnline={isUserOnline(activePeer.id)}
-            socket={socket}
-            apiUrl={API_URL}
-            onStartCall={handleStartCall}
-            onOpenMusicRoom={handleOpenMusicRoom}
-            onBackToInbox={() => setActivePeer(null)}
-            activeTheme={activeTheme}
-          />
+          <ErrorBoundary name="Chat" context="message">
+            <ChatBox
+              key={activePeer.id}
+              currentUser={currentUser}
+              activePeer={activePeer}
+              isPeerOnline={isUserOnline(activePeer.id)}
+              socket={socket}
+              apiUrl={API_URL}
+              onStartCall={handleStartCall}
+              onOpenMusicRoom={handleOpenMusicRoom}
+              onBackToInbox={() => setActivePeer(null)}
+              activeTheme={activeTheme}
+            />
+          </ErrorBoundary>
         ) : (
           <div className="flex-1 flex items-center justify-center">
             {searchState.status === 'error' ? (
@@ -1635,18 +1692,26 @@ export default function App() {
         />
       )}
 
-      <CallOverlay
-        callState={callState}
-        feedback={callFeedback}
-        remoteUser={callRemoteUser}
-        isVideo={isVideoCall}
-        localStream={localStream}
-        remoteStream={remoteStream}
-        peerConnection={peerConnection}
-        onAccept={handleAcceptCall}
-        onReject={handleRejectCall}
-        onEnd={handleEndCall}
-      />
+      <ErrorBoundary
+        name="Call controls"
+        context="call"
+        onError={() => {
+          if (callRef.current) finishCallLocally('failed', 'Call controls failed.');
+        }}
+      >
+        <CallOverlay
+          callState={callState}
+          feedback={callFeedback}
+          remoteUser={callRemoteUser}
+          isVideo={isVideoCall}
+          localStream={localStream}
+          remoteStream={remoteStream}
+          peerConnection={peerConnection}
+          onAccept={handleAcceptCall}
+          onReject={handleRejectCall}
+          onEnd={handleEndCall}
+        />
+      </ErrorBoundary>
 
       {incomingMusicInvite && (
         <div
@@ -1682,16 +1747,24 @@ export default function App() {
       )}
 
       {musicRoomId && (
-        <MusicRoomModal
-          roomId={musicRoomId}
-          currentUser={currentUser}
-          peerUser={musicPeer}
-          socket={socket}
-          onLeave={() => {
-            setMusicRoomId(null);
-            setMusicPeer(null);
+        <ErrorBoundary
+          name="Music room"
+          context="music"
+          onError={() => {
+            socket.emit('music:leave', { roomId: musicRoomId });
           }}
-        />
+        >
+          <MusicRoomModal
+            roomId={musicRoomId}
+            currentUser={currentUser}
+            peerUser={musicPeer}
+            socket={socket}
+            onLeave={() => {
+              setMusicRoomId(null);
+              setMusicPeer(null);
+            }}
+          />
+        </ErrorBoundary>
       )}
     </div>
   );

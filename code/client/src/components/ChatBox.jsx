@@ -1,6 +1,7 @@
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useRef, useReducer } from 'react';
 import { ArrowLeft, Send, Phone, Video, Music, Radio } from 'lucide-react';
 import { getErrorMessage, logClientError, requestJson } from '../lib/api';
+import { historyStatusReducer } from '../lib/stateMachines';
 
 const REACTION_EMOJIS = ['👍', '❤️', '😂', '🔥'];
 
@@ -65,7 +66,7 @@ export default function ChatBox({
   activeTheme = 'dark',
 }) {
   const [messages, setMessages] = useState([]);
-  const [historyStatus, setHistoryStatus] = useState('loading');
+  const [historyStatus, setHistoryStatus] = useReducer(historyStatusReducer, 'loading');
   const [historyError, setHistoryError] = useState('');
   const [text, setText] = useState('');
   const [peerTyping, setPeerTyping] = useState(false);

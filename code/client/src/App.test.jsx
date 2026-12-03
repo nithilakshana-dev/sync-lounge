@@ -44,7 +44,13 @@ vi.mock('peerjs', () => ({
   default: mocks.peerConstructor,
 }));
 
-vi.mock('./components/ChatBox', () => ({ default: () => null }));
+vi.mock('./components/ChatBox', () => ({
+  default: ({ onStartCall }) => (
+    <button type="button" onClick={() => onStartCall(false)}>
+      Start test call
+    </button>
+  ),
+}));
 vi.mock('./components/MusicRoomModal', () => ({ default: () => null }));
 
 const loggedInUser = {
@@ -87,6 +93,7 @@ describe('Sync Lounge interaction feedback', () => {
     localStorage.clear();
     mocks.socket.connected = false;
     mocks.peer.open = false;
+    mocks.peer.id = 'test-peer-id';
     mocks.peer.disconnected = false;
     mocks.peer.destroyed = false;
     vi.spyOn(console, 'error').mockImplementation(() => {});
@@ -191,6 +198,45 @@ describe('Sync Lounge interaction feedback', () => {
       { username: 'qa-user', password: 'test-password' },
       { username: 'qa-user', password: 'test-password' },
     ]);
+  });
+
+  it.each([
+    ['login', '/api/auth/login', 'Log In to Account'],
+    ['register', '/api/auth/register', 'Create Unique ID'],
+  ])('completes a successful %s session', async (mode, endpoint, submitLabel) => {
+    const requestBodies = [];
+    globalThis.fetch.mockImplementation((url, options = {}) => {
+      if (String(url).endsWith(endpoint)) {
+        requestBodies.push(JSON.parse(options.body));
+        return Promise.resolve(response(loggedInUser));
+      }
+      return Promise.resolve(defaultFetch(url));
+    });
+
+    render(<App />);
+    if (mode === 'register') {
+      fireEvent.click(screen.getByRole('button', { name: 'Create Account' }));
+    }
+    fireEvent.change(screen.getByPlaceholderText('e.g., sanjay'), {
+      target: { value: 'test-user' },
+    });
+    fireEvent.change(
+      screen.getByPlaceholderText(
+        mode === 'register' ? 'Create password (min 6 chars)' : 'Enter your password'
+      ),
+      { target: { value: 'secure-password' } }
+    );
+    fireEvent.click(screen.getByRole('button', { name: submitLabel }));
+
+    expect(await screen.findByRole('heading', { name: 'Recent Conversations' }))
+      .toBeInTheDocument();
+    expect(requestBodies).toEqual([
+      { username: 'test-user', password: 'secure-password' },
+    ]);
+    expect(JSON.parse(localStorage.getItem('sync_lounge_user'))).toMatchObject({
+      id: loggedInUser.id,
+      username: loggedInUser.username,
+    });
   });
 
   it('debounces user search and offers retry before the no-match state', async () => {
@@ -410,5 +456,51 @@ describe('Sync Lounge interaction feedback', () => {
     expect(mocks.socket.emit).toHaveBeenCalledWith('call:reject', {
       callId: 'incoming-call',
     });
+  });
+
+  it('stops local media tracks when an outgoing call is ended', async () => {
+    vi.useFakeTimers();
+    mocks.peer.open = true;
+    mocks.peer.id = 'peer-test-user';
+    const track = { enabled: false, stop: vi.fn() };
+    const localStream = {
+      getTracks: () => [track],
+      getAudioTracks: () => [track],
+      getVideoTracks: () => [],
+    };
+    vi.stubGlobal('navigator', {
+      mediaDevices: { getUserMedia: vi.fn(async () => localStream) },
+    });
+    globalThis.fetch.mockImplementation((url) => {
+      if (String(url).includes('/api/users/search')) {
+        return Promise.resolve(response({
+          user: { id: 'peer-user-id', username: 'contact' },
+        }));
+      }
+      return Promise.resolve(defaultFetch(url));
+    });
+
+    renderLoggedInApp();
+    fireEvent.change(screen.getByRole('textbox', { name: 'Search users' }), {
+      target: { value: 'contact' },
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(300);
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Open chat with contact' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Start test call' }));
+
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(mocks.socket.emit).toHaveBeenCalledWith(
+      'call:initiate',
+      expect.objectContaining({ receiverId: 'peer-user-id' })
+    );
+    expect(screen.getByText('Ringing...')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Hang up call' }));
+    expect(track.stop).toHaveBeenCalledOnce();
   });
 });

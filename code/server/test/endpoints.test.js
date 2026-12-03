@@ -120,3 +120,89 @@ test('invalid auth input returns a structured client error', async () => {
   assert.equal(response.status, 400);
   assert.equal(typeof response.body.error, 'string');
 });
+
+test('registration and login complete against an isolated Supabase REST fixture', async () => {
+  const originalFetch = globalThis.fetch;
+  const users = [];
+  globalThis.fetch = async (input, options = {}) => {
+    const url = new URL(String(input));
+    if (url.pathname !== '/rest/v1/users') return originalFetch(input, options);
+
+    if (options.method === 'POST') {
+      const [created] = JSON.parse(options.body);
+      const user = {
+        id: 'qa-auth-integration-user',
+        ...created,
+        bio: '',
+        created_at: new Date().toISOString(),
+      };
+      users.push(user);
+      const selected = {
+        id: user.id,
+        username: user.username,
+        tag_code: user.tag_code,
+        full_handle: user.full_handle,
+        bio: user.bio,
+        theme: user.theme,
+        is_guest: user.is_guest,
+        created_at: user.created_at,
+      };
+      return new Response(JSON.stringify(selected), {
+        status: 201,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+
+    const filter = url.searchParams.get('username') || '';
+    const username = filter.replace(/^ilike\./, '').replace(/\*$/g, '').toLowerCase();
+    const matches = users.filter((user) => user.username.toLowerCase() === username);
+    return new Response(JSON.stringify(matches), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    });
+  };
+
+  try {
+    const registered = await request('/api/auth/register', {
+      method: 'POST',
+      body: { username: 'IntegrationUser', password: 'secure-password' },
+    });
+    assert.equal(registered.status, 201);
+    assert.equal(registered.body.username, 'IntegrationUser');
+    assert.equal('password_hash' in registered.body, false);
+
+    const loggedIn = await request('/api/auth/login', {
+      method: 'POST',
+      body: { username: 'integrationuser', password: 'secure-password' },
+    });
+    assert.equal(loggedIn.status, 200);
+    assert.equal(loggedIn.body.id, registered.body.id);
+    assert.equal('password_hash' in loggedIn.body, false);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('API telemetry records latency and failed searches without query data', async () => {
+  const originalInfo = console.info;
+  const entries = [];
+  console.info = (...args) => entries.push(args);
+
+  try {
+    const response = await request('/api/users/search?handle=x&token=private-query');
+    assert.equal(response.status, 400);
+    const records = entries
+      .filter(([prefix]) => prefix === '[SyncLounge:telemetry]')
+      .map(([, value]) => JSON.parse(value));
+    assert.ok(records.some((record) =>
+      record.event === 'api.request' &&
+      record.context === 'search' &&
+      Number.isFinite(record.durationMs) &&
+      record.outcome === 'failure'
+    ));
+    assert.ok(records.some((record) => record.event === 'search.failed'));
+    assert.ok(!JSON.stringify(records).includes('private-query'));
+  } finally {
+    console.info = originalInfo;
+  }
+});

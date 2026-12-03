@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import ChatBox from './ChatBox';
 
@@ -85,7 +85,7 @@ describe('ChatBox realtime interactions', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Reply to message from Bob' }));
     fireEvent.change(input, { target: { value: 'Yes, I will.' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Send message' }));
+    fireEvent.click(screen.getAllByRole('button', { name: 'Send message' })[0]);
     const sentMessage = emitted.find(([event]) => event === 'dm:send')[1];
     expect(sentMessage).toMatchObject({
       content: 'Yes, I will.',
@@ -223,5 +223,119 @@ describe('ChatBox realtime interactions', () => {
       handlers.get('dm:seen')({ readerId: activePeer.id, senderId: currentUser.id });
     });
     expect(screen.getByText('Seen')).toBeInTheDocument();
+  });
+
+  it('synchronizes two chat sessions for messages, replies, reactions, and seen receipts', async () => {
+    let messageSequence = 0;
+    const handlers = [new Map(), new Map()];
+    const sockets = [0, 1].map((index) => {
+      const peerIndex = 1 - index;
+      const socket = {
+        connected: true,
+        on: vi.fn((event, handler) => {
+          const current = handlers[index].get(event) || [];
+          handlers[index].set(event, [...current, handler]);
+        }),
+        off: vi.fn((event) => handlers[index].delete(event)),
+        emit: vi.fn((event, payload) => {
+          if (event === 'dm:typing') {
+            handlers[peerIndex].get('dm:typing')?.forEach((handler) => handler({
+              senderId: payload.senderId,
+              isTyping: payload.isTyping,
+            }));
+          }
+          if (event === 'dm:read') {
+            handlers[payload.senderId === currentUser.id ? 0 : 1]
+              .get('dm:seen')
+              ?.forEach((handler) => handler({
+                readerId: payload.readerId,
+                senderId: payload.senderId,
+              }));
+          }
+          if (event === 'dm:reaction') {
+            [0, 1].forEach((socketIndex) =>
+              handlers[socketIndex].get('dm:reaction')?.forEach((handler) =>
+                handler({
+                  ...payload,
+                  userId: payload.senderId,
+                })
+              )
+            );
+          }
+        }),
+        timeout: vi.fn(() => ({
+          emit: vi.fn((event, payload, acknowledge) => {
+            if (event !== 'dm:send') return;
+            messageSequence += 1;
+            const message = {
+              id: `server-message-${messageSequence}`,
+              clientTempId: payload.clientTempId,
+              sender_id: payload.senderId,
+              receiver_id: payload.receiverId,
+              content: payload.content,
+              replyTo: payload.replyTo,
+              created_at: new Date().toISOString(),
+            };
+            [0, 1].forEach((socketIndex) =>
+              handlers[socketIndex].get('dm:receive')?.forEach((handler) => handler(message))
+            );
+            acknowledge(null, { ok: true });
+          }),
+        })),
+      };
+      return socket;
+    });
+
+    const { container } = render(
+      <>
+        <ChatBox
+          currentUser={currentUser}
+          activePeer={activePeer}
+          isPeerOnline
+          socket={sockets[0]}
+          apiUrl="http://api.test"
+          onStartCall={() => {}}
+          onOpenMusicRoom={() => {}}
+          onBackToInbox={() => {}}
+        />
+        <ChatBox
+          currentUser={activePeer}
+          activePeer={currentUser}
+          isPeerOnline
+          socket={sockets[1]}
+          apiUrl="http://api.test"
+          onStartCall={() => {}}
+          onOpenMusicRoom={() => {}}
+          onBackToInbox={() => {}}
+        />
+      </>
+    );
+
+    fireEvent.change(screen.getByRole('textbox', { name: 'Message Bob' }), {
+      target: { value: 'First hello' },
+    });
+    fireEvent.click(screen.getAllByRole('button', { name: 'Send message' })[0]);
+    expect(screen.getAllByText('First hello')).toHaveLength(2);
+    expect(within(container).getByText('Seen')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Reply to message from Alice' }));
+    fireEvent.change(screen.getByRole('textbox', { name: 'Message Alice' }), {
+      target: { value: 'Reply body' },
+    });
+    fireEvent.click(screen.getAllByRole('button', { name: 'Send message' })[1]);
+    expect(screen.getAllByText('Reply body')).toHaveLength(2);
+
+    const reactionButtons = screen.getAllByRole('button', { name: 'React 👍' });
+    expect(handlers.map((registered) => registered.get('dm:reaction')?.length)).toEqual([1, 1]);
+    fireEvent.click(reactionButtons[0]);
+    expect(sockets[0].emit).toHaveBeenCalledWith(
+      'dm:reaction',
+      expect.objectContaining({ messageId: expect.any(String), active: true })
+    );
+    const selectedReactions = screen
+      .getAllByRole('button', { name: 'React 👍' })
+      .filter((button) => button.getAttribute('aria-pressed') === 'true');
+    expect(selectedReactions).toHaveLength(1);
+    expect(screen.getAllByText('👍 1')).toHaveLength(2);
   });
 });
