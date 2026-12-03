@@ -206,7 +206,7 @@ export default function App() {
   const showQuickStart = Boolean(
     userId &&
     quickStartDismissedFor !== userId &&
-    localStorage.getItem(`sync_lounge_quickstart_dismissed_${userId}`) !== 'true'
+    localStorage.getItem(`synclounge_onboarding_dismissed_${userId}`) !== 'true'
   );
   const [callState, setCallState] = useState('idle');
   const [callFeedback, setCallFeedback] = useState('');
@@ -220,6 +220,51 @@ export default function App() {
   const [musicRoomId, setMusicRoomId] = useState(null);
   const [musicPeer, setMusicPeer] = useState(null);
   const [incomingMusicInvite, setIncomingMusicInvite] = useState(null);
+  const musicInviteDialogRef = useRef(null);
+
+  useEffect(() => {
+    if (!incomingMusicInvite) return undefined;
+    const dialog = musicInviteDialogRef.current;
+    const previousFocus = document.activeElement;
+    const getFocusableElements = () => Array.from(
+      dialog?.querySelectorAll('button:not([disabled])') || []
+    );
+    getFocusableElements()[0]?.focus();
+
+    const handleDialogKeyDown = (event) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        socket.emit('music:decline', {
+          invitationId: incomingMusicInvite.invitationId,
+          roomId: incomingMusicInvite.roomId,
+        });
+        setIncomingMusicInvite(null);
+        return;
+      }
+      if (event.key !== 'Tab') return;
+      const focusable = getFocusableElements();
+      if (focusable.length === 0) {
+        event.preventDefault();
+        dialog?.focus();
+        return;
+      }
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      if (event.shiftKey && document.activeElement === first) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
+
+    document.addEventListener('keydown', handleDialogKeyDown);
+    return () => {
+      document.removeEventListener('keydown', handleDialogKeyDown);
+      if (previousFocus instanceof HTMLElement) previousFocus.focus();
+    };
+  }, [incomingMusicInvite, socket]);
 
   useEffect(() => {
     requestJson(
@@ -541,7 +586,10 @@ export default function App() {
         ];
       });
 
-      if (isIncoming && activePeerRef.current?.id !== msg.sender_id) {
+      if (
+        isIncoming &&
+        String(activePeerRef.current?.id) !== String(msg.sender_id)
+      ) {
         setUnreadCounts((prev) => ({
           ...prev,
           [msg.sender_id]: (prev[msg.sender_id] || 0) + 1,
@@ -1112,6 +1160,7 @@ export default function App() {
 
           {authError && (
             <div
+              id="auth-error"
               role="alert"
               className="mb-4 px-3.5 py-2.5 rounded-xl bg-red-500/10 border border-red-500/20 text-red-400 text-xs"
             >
@@ -1140,10 +1189,15 @@ export default function App() {
                   placeholder="e.g., sanjay"
                   value={usernameInput}
                   onChange={(e) => setUsernameInput(e.target.value)}
+                  aria-invalid={Boolean(authError)}
+                  aria-describedby={authError ? 'auth-error' : 'auth-username-help'}
                   required
                   className="w-full bg-zinc-950 border border-zinc-800 rounded-xl pl-10 pr-4 py-3 text-sm focus:outline-none focus:border-emerald-500"
                 />
               </div>
+              <p id="auth-username-help" className="sr-only">
+                Enter a username to sign in or create an account.
+              </p>
             </div>
 
             <div>
@@ -1159,10 +1213,15 @@ export default function App() {
                   }
                   value={passwordInput}
                   onChange={(e) => setPasswordInput(e.target.value)}
+                  aria-invalid={Boolean(authError)}
+                  aria-describedby={authError ? 'auth-error' : 'auth-password-help'}
                   required
                   className="w-full bg-zinc-950 border border-zinc-800 rounded-xl pl-10 pr-4 py-3 text-sm focus:outline-none focus:border-emerald-500"
                 />
               </div>
+              <p id="auth-password-help" className="sr-only">
+                Enter your password to continue.
+              </p>
             </div>
 
             <button
@@ -1227,6 +1286,12 @@ export default function App() {
           : 'bg-zinc-950 text-zinc-100'
       }`}
     >
+      <a
+        className="app-skip-link"
+        href={activePeer ? '#main-content' : '#conversation-list'}
+      >
+        Skip to {activePeer ? 'conversation' : 'recent conversations'}
+      </a>
       {appError && (
         <div
           role="alert"
@@ -1326,7 +1391,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => {
-                  localStorage.setItem(`sync_lounge_quickstart_dismissed_${userId}`, 'true');
+                  localStorage.setItem(`synclounge_onboarding_dismissed_${userId}`, 'true');
                   setQuickStartDismissedFor(userId);
                 }}
                 className="rounded px-1 text-zinc-400 underline underline-offset-2 hover:text-white"
@@ -1334,10 +1399,11 @@ export default function App() {
                 Dismiss
               </button>
             </div>
-            <p>
-              Search a username to start a chat. Use the call buttons for voice or video,
-              or invite your contact to a synchronized music room.
-            </p>
+            <ul className="space-y-1">
+              <li>Search for a username and open the conversation to message.</li>
+              <li>Use the phone or video button to start a call.</li>
+              <li>Choose Invite to Room for synchronized music.</li>
+            </ul>
           </section>
         )}
 
@@ -1421,7 +1487,11 @@ export default function App() {
           </div>
         </form>
 
-        <div className="flex-1 overflow-y-auto p-2 space-y-1">
+        <div
+          id="conversation-list"
+          tabIndex="-1"
+          className="flex-1 overflow-y-auto p-2 space-y-1"
+        >
           <div className="flex items-center justify-between px-3 py-2">
             <h2 className="text-[11px] font-semibold uppercase tracking-wider text-zinc-500">
               Recent Conversations
@@ -1429,12 +1499,10 @@ export default function App() {
             <span className="text-[10px] text-zinc-500">{contacts.length}</span>
           </div>
           {contacts.length === 0 ? (
-            searchState.status === 'empty' ? null : (
-              <div className="text-center text-zinc-500 text-xs mt-10 px-4">
-                <UserPlus className="w-6 h-6 mx-auto mb-2 opacity-50" />
-                Search someone&apos;s unique username above to start a chat.
-              </div>
-            )
+            <div role="status" className="text-center text-zinc-500 text-xs mt-10 px-4">
+              <UserPlus className="w-6 h-6 mx-auto mb-2 opacity-50" />
+              No conversations yet. Search for someone to start a chat, call, or music room.
+            </div>
           ) : (
             contacts.map((person) => {
               const isOnline = isUserOnline(person.id);
@@ -1483,7 +1551,11 @@ export default function App() {
 
                   <div className="flex items-center gap-2 shrink-0">
                     {unreadCount > 0 && (
-                      <span className="min-w-5 h-5 px-1.5 rounded-full bg-emerald-500 text-zinc-950 text-[11px] font-bold flex items-center justify-center">
+                      <span
+                        role="status"
+                        aria-label={`${unreadCount} unread message${unreadCount === 1 ? '' : 's'}`}
+                        className="min-w-5 h-5 px-1.5 rounded-full bg-emerald-500 text-zinc-950 text-[11px] font-bold flex items-center justify-center"
+                      >
                         {unreadCount}
                       </span>
                     )}
@@ -1507,7 +1579,11 @@ export default function App() {
         </div>
       </aside>
 
-      <main className={`flex-1 min-w-0 min-h-0 flex flex-col ${activePeer ? 'flex' : 'hidden md:flex'}`}>
+      <main
+        id="main-content"
+        tabIndex="-1"
+        className={`flex-1 min-w-0 min-h-0 flex flex-col ${activePeer ? 'flex' : 'hidden md:flex'}`}
+      >
         {activePeer ? (
           <ChatBox
             key={activePeer.id}
@@ -1573,11 +1649,19 @@ export default function App() {
       />
 
       {incomingMusicInvite && (
-        <div className="fixed top-5 right-5 z-50 w-80 bg-zinc-900/95 backdrop-blur-md border border-emerald-500/40 rounded-2xl p-4 shadow-2xl animate-slide-in-right">
-          <p className="text-sm font-semibold text-zinc-100">
+        <div
+          role="alertdialog"
+          aria-modal="true"
+          aria-labelledby="music-invite-title"
+          aria-describedby="music-invite-description"
+          ref={musicInviteDialogRef}
+          tabIndex="-1"
+          className="fixed top-5 right-5 z-50 w-80 bg-zinc-900/95 backdrop-blur-md border border-emerald-500/40 rounded-2xl p-4 shadow-2xl animate-slide-in-right"
+        >
+          <p id="music-invite-title" className="text-sm font-semibold text-zinc-100">
             {incomingMusicInvite.host.username}
           </p>
-          <p className="text-xs text-emerald-400 mt-0.5 mb-3">
+          <p id="music-invite-description" className="text-xs text-emerald-400 mt-0.5 mb-3">
             Invited you to a Synchronized Music Room
           </p>
           <div className="grid grid-cols-2 gap-2">

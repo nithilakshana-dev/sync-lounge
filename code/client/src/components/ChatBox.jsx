@@ -40,6 +40,19 @@ function mergeMessages(existing, incoming) {
   return merged;
 }
 
+function formatMessageTimestamp(value) {
+  const timestamp = new Date(value);
+  if (Number.isNaN(timestamp.getTime())) return '';
+  return timestamp.toLocaleTimeString(undefined, {
+    hour: 'numeric',
+    minute: '2-digit',
+  });
+}
+
+function createClientTempId() {
+  return `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
 export default function ChatBox({
   currentUser,
   activePeer,
@@ -56,8 +69,7 @@ export default function ChatBox({
   const [historyError, setHistoryError] = useState('');
   const [text, setText] = useState('');
   const [peerTyping, setPeerTyping] = useState(false);
-  const [sendError, setSendError] = useState('');
-  const [retryPayload, setRetryPayload] = useState(null);
+  const [liveAnnouncement, setLiveAnnouncement] = useState('');
   const [replyTo, setReplyTo] = useState(null);
   const [messageReactions, setMessageReactions] = useState({});
   const [sending, setSending] = useState(false);
@@ -115,13 +127,25 @@ export default function ChatBox({
   useEffect(() => {
     const handleReceive = (msg) => {
       const isRelevant =
-        (msg.sender_id === currentUser.id && msg.receiver_id === activePeer.id) ||
-        (msg.sender_id === activePeer.id && msg.receiver_id === currentUser.id);
+        (String(msg.sender_id) === String(currentUser.id) &&
+          String(msg.receiver_id) === String(activePeer.id)) ||
+        (String(msg.sender_id) === String(activePeer.id) &&
+          String(msg.receiver_id) === String(currentUser.id));
 
       if (isRelevant) {
         receivedLiveMessageRef.current = true;
-        setMessages((previous) => mergeMessages(previous, [msg]));
+        const isMine = String(msg.sender_id) === String(currentUser.id);
+        setMessages((previous) => mergeMessages(previous, [
+          isMine ? { ...msg, deliveryState: 'sent' } : msg,
+        ]));
         setHistoryStatus((status) => status === 'empty' ? 'loaded' : status);
+        if (!isMine) {
+          setLiveAnnouncement(`${activePeer.username}: ${msg.content}`);
+          socket.emit('dm:read', {
+            readerId: currentUser.id,
+            senderId: activePeer.id,
+          });
+        }
       }
     };
 
@@ -154,16 +178,45 @@ export default function ChatBox({
       });
     };
 
+    const handleSeen = ({ readerId, senderId }) => {
+      if (
+        String(senderId) !== String(currentUser.id) ||
+        String(readerId) !== String(activePeer.id)
+      ) return;
+      setMessages((previous) =>
+        previous.map((message) =>
+          String(message.sender_id) === String(currentUser.id) &&
+          String(message.receiver_id) === String(readerId)
+            ? { ...message, deliveryState: 'seen' }
+            : message
+        )
+      );
+    };
+
     socket.on('dm:receive', handleReceive);
     socket.on('dm:typing', handleTyping);
     socket.on('dm:reaction', handleReaction);
+    socket.on('dm:seen', handleSeen);
 
     return () => {
       socket.off('dm:receive', handleReceive);
       socket.off('dm:typing', handleTyping);
       socket.off('dm:reaction', handleReaction);
+      socket.off('dm:seen', handleSeen);
       clearTimeout(peerTypingTimeoutRef.current);
     };
+  }, [socket, currentUser.id, activePeer.id]);
+
+  useEffect(() => {
+    const markConversationRead = () => {
+      socket.emit('dm:read', {
+        readerId: currentUser.id,
+        senderId: activePeer.id,
+      });
+    };
+    if (socket.connected) markConversationRead();
+    socket.on('connect', markConversationRead);
+    return () => socket.off('connect', markConversationRead);
   }, [socket, currentUser.id, activePeer.id]);
 
   useEffect(() => () => {
@@ -209,16 +262,40 @@ export default function ChatBox({
     }, 1200);
   };
 
-  const sendMessage = (content, quotedMessage = replyTo) => {
+  const sendMessage = (content, quotedMessage = replyTo, previousMessage = null) => {
     const cleanContent = content.trim();
     if (!cleanContent || sending) return;
-    setSendError('');
+    const clientTempId =
+      previousMessage?.clientTempId || previousMessage?.id || createClientTempId();
+    const retrying = Boolean(previousMessage);
+    setMessages((previous) => mergeMessages(previous, [{
+      ...previousMessage,
+      id: previousMessage?.id || clientTempId,
+      clientTempId,
+      sender_id: currentUser.id,
+      receiver_id: activePeer.id,
+      content: cleanContent,
+      created_at: previousMessage?.created_at || new Date().toISOString(),
+      replyTo: quotedMessage || null,
+      deliveryState: retrying ? 'retrying' : 'sending',
+      deliveryError: '',
+    }]));
     setSending(true);
 
     const failSend = (error) => {
       logClientError('message-send', error);
-      setSendError(getErrorMessage(error, 'message'));
-      setRetryPayload({ content: cleanContent, replyTo: quotedMessage });
+      setMessages((previous) =>
+        previous.map((message) =>
+          messageAliases(message).includes(String(clientTempId)) &&
+          !['sent', 'seen'].includes(message.deliveryState)
+            ? {
+                ...message,
+                deliveryState: 'failed',
+                deliveryError: getErrorMessage(error, 'message'),
+              }
+            : message
+        )
+      );
       setSending(false);
     };
 
@@ -233,7 +310,7 @@ export default function ChatBox({
         senderId: currentUser.id,
         receiverId: activePeer.id,
         content: cleanContent,
-        clientTempId: `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`,
+        clientTempId,
         replyTo: quotedMessage
           ? {
               id: quotedMessage.id,
@@ -248,12 +325,18 @@ export default function ChatBox({
           return;
         }
 
+        setMessages((previous) =>
+          previous.map((message) =>
+            messageAliases(message).includes(String(clientTempId)) &&
+            !['seen'].includes(message.deliveryState)
+              ? { ...message, deliveryState: 'sent', deliveryError: '' }
+              : message
+          )
+        );
         setText((current) => current.trim() === cleanContent ? '' : current);
         setReplyTo((current) =>
           current?.id === quotedMessage?.id ? null : current
         );
-        setSendError('');
-        setRetryPayload(null);
         setSending(false);
         socket.emit('dm:typing', {
           senderId: currentUser.id,
@@ -332,7 +415,7 @@ export default function ChatBox({
           </div>
           <div className="min-w-0">
             <h2 className="truncate font-semibold text-sm">{activePeer.username}</h2>
-            <p className="text-xs text-zinc-500">
+            <p className="text-xs text-zinc-500" role="status" aria-live="polite">
               {peerTyping ? (
                 <span className="text-emerald-500 font-medium">typing...</span>
               ) : 'Direct message'}
@@ -397,6 +480,10 @@ export default function ChatBox({
         </p>
       </header>
 
+      <div className="sr-only" aria-live="polite" aria-atomic="true">
+        {liveAnnouncement}
+      </div>
+
       <div
         ref={messagesContainerRef}
         onScroll={handleMessagesScroll}
@@ -421,16 +508,21 @@ export default function ChatBox({
           </div>
         )}
         {historyStatus === 'empty' && messages.length === 0 ? (
-          <div className="h-full flex flex-col items-center justify-center text-zinc-500 text-xs">
+          <div
+            role="status"
+            className="h-full flex flex-col items-center justify-center text-zinc-500 text-xs"
+          >
             <Radio className="w-6 h-6 mb-2 opacity-40" />
             Say hello to {activePeer.username}!
           </div>
         ) : null}
         {messages.map((msg) => {
-            const isMine = msg.sender_id === currentUser.id;
+            const isMine = String(msg.sender_id) === String(currentUser.id);
+            const deliveryState = isMine ? msg.deliveryState || 'sent' : '';
+            const timestamp = formatMessageTimestamp(msg.created_at);
             return (
               <div
-                key={msg.id}
+                key={msg.clientTempId || msg.id}
                 className={`flex ${isMine ? 'justify-end' : 'justify-start'}`}
               >
                 <div
@@ -445,7 +537,7 @@ export default function ChatBox({
                   {msg.replyTo && (
                     <div className="mb-2 rounded-lg border-l-2 border-emerald-400/70 bg-black/10 px-2.5 py-1.5 text-xs">
                       <p className="font-semibold opacity-80">
-                        {msg.replyTo.sender_id === currentUser.id
+                        {String(msg.replyTo.sender_id) === String(currentUser.id)
                           ? currentUser.username
                           : activePeer.username}
                       </p>
@@ -483,6 +575,37 @@ export default function ChatBox({
                       Reply
                     </button>
                   </div>
+                  {(timestamp || isMine) && (
+                    <div className="mt-2 flex flex-wrap items-center justify-end gap-2 text-[10px] opacity-75">
+                      {timestamp && (
+                        <time dateTime={msg.created_at} aria-label={`Sent at ${timestamp}`}>
+                          {timestamp}
+                        </time>
+                      )}
+                      {isMine && (
+                        <span>
+                          {deliveryState === 'sending' && 'Sending…'}
+                          {deliveryState === 'retrying' && 'Retrying…'}
+                          {deliveryState === 'failed' && 'Failed'}
+                          {deliveryState === 'seen' && 'Seen'}
+                          {deliveryState === 'sent' && 'Sent'}
+                        </span>
+                      )}
+                    </div>
+                  )}
+                  {deliveryState === 'failed' && (
+                    <div role="alert" className="mt-1 flex items-center justify-end gap-2 text-[11px] text-red-700">
+                      <span>{msg.deliveryError || 'Message failed to send.'}</span>
+                      <button
+                        type="button"
+                        disabled={sending}
+                        onClick={() => sendMessage(msg.content, msg.replyTo, msg)}
+                        className="font-semibold underline underline-offset-2 disabled:opacity-50"
+                      >
+                        Retry
+                      </button>
+                    </div>
+                  )}
                 </div>
               </div>
             );
@@ -498,20 +621,6 @@ export default function ChatBox({
             : 'bg-zinc-900/40 border-zinc-800'
         }`}
       >
-        {sendError && (
-          <div role="alert" className="absolute bottom-20 left-4 right-4 z-10 rounded-lg bg-red-950/95 p-3 text-xs text-red-300 shadow-lg">
-            <p>{sendError}</p>
-            <button
-              type="button"
-              onClick={() =>
-                retryPayload && sendMessage(retryPayload.content, retryPayload.replyTo)
-              }
-              className="mt-1 font-semibold underline underline-offset-2"
-            >
-              Retry
-            </button>
-          </div>
-        )}
         <div className="flex items-center gap-3">
           <div className="min-w-0 flex-1">
             {replyTo && (

@@ -47,6 +47,7 @@ export default function MusicRoomModal({
   const [hostUserId, setHostUserId] = useState(null);
 
   const playerRef = useRef(null);
+  const dialogRef = useRef(null);
   const playerReadyRef = useRef(false);
   const remoteActionUntilRef = useRef(0);
   const playerTrackIdRef = useRef(null);
@@ -61,6 +62,39 @@ export default function MusicRoomModal({
 
   useEffect(() => {
     let disposed = false;
+    const previousFocus = document.activeElement;
+    const dialog = dialogRef.current;
+    const getFocusableElements = () => Array.from(
+      dialog?.querySelectorAll(
+        'a[href], button:not([disabled]), input:not([disabled]), iframe, [tabindex]:not([tabindex="-1"])'
+      ) || []
+    );
+    getFocusableElements()[0]?.focus();
+    const handleDialogKeyDown = (event) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        livePropsRef.current.socket.emit('music:leave', { roomId });
+        livePropsRef.current.onLeave();
+        return;
+      }
+      if (event.key !== 'Tab') return;
+      const focusable = getFocusableElements();
+      if (focusable.length === 0) {
+        event.preventDefault();
+        dialog?.focus();
+        return;
+      }
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      if (event.shiftKey && document.activeElement === first) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
+    document.addEventListener('keydown', handleDialogKeyDown);
     const activeSocket = livePropsRef.current.socket;
     const applyRoomStateToPlayer = (state) => {
       const player = playerRef.current;
@@ -229,6 +263,8 @@ export default function MusicRoomModal({
 
     return () => {
       disposed = true;
+      document.removeEventListener('keydown', handleDialogKeyDown);
+      if (previousFocus instanceof HTMLElement) previousFocus.focus();
       activeSocket.off('music:state', handleRoomState);
       activeSocket.off('music:queue_added', handleQueueAdded);
       activeSocket.off('music:peer_left', handlePeerLeft);
@@ -350,7 +386,14 @@ export default function MusicRoomModal({
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-zinc-950/95 backdrop-blur-md flex flex-col p-6 text-zinc-100 animate-modal-enter">
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="music-room-title"
+      ref={dialogRef}
+      tabIndex="-1"
+      className="fixed inset-0 z-50 bg-zinc-950/95 backdrop-blur-md flex flex-col p-6 text-zinc-100 animate-modal-enter"
+    >
       <div className="flex items-center justify-between pb-4 border-b border-zinc-800">
         <div className="flex items-center gap-3">
           <div className="p-2.5 rounded-xl bg-emerald-500/15 text-emerald-400">
@@ -358,7 +401,7 @@ export default function MusicRoomModal({
           </div>
           <div>
             <div className="flex items-center gap-2">
-              <h2 className="font-bold text-base">Sync Lounge Music Room</h2>
+              <h2 id="music-room-title" className="font-bold text-base">Sync Lounge Music Room</h2>
               <span className="px-2 py-0.5 text-[11px] font-semibold rounded-full bg-emerald-500/15 text-emerald-400 flex items-center gap-1">
                 <Radio className="w-3 h-3 animate-pulse" />
                 LIVE SYNC
@@ -367,6 +410,9 @@ export default function MusicRoomModal({
             <p className="text-xs text-zinc-400">
               Listening with <span className="text-zinc-200 font-medium">{peerUser?.username}</span>
               <span className="ml-2 text-emerald-400">{isHost ? 'Host' : 'Listener'}</span>
+            </p>
+            <p role="status" aria-live="polite" className="sr-only">
+              {joining ? 'Joining music room...' : joined ? 'Connected to music room.' : ''}
             </p>
           </div>
         </div>
@@ -435,6 +481,9 @@ export default function MusicRoomModal({
               placeholder="Paste YouTube URL..."
               value={urlInput}
               onChange={(e) => setUrlInput(e.target.value)}
+              aria-label="YouTube URL or video ID"
+              aria-invalid={Boolean(error)}
+              aria-describedby={error ? 'music-room-error' : undefined}
               className="w-full bg-zinc-950 border border-zinc-800 rounded-xl px-3 py-2 text-xs focus:outline-none focus:border-emerald-500"
             />
             <div className="flex gap-2">
@@ -443,6 +492,8 @@ export default function MusicRoomModal({
                 placeholder="Song title (optional)"
                 value={titleInput}
                 onChange={(e) => setTitleInput(e.target.value)}
+                aria-label="Song title (optional)"
+                aria-describedby={error ? 'music-room-error' : undefined}
                 className="flex-1 bg-zinc-950 border border-zinc-800 rounded-xl px-3 py-2 text-xs focus:outline-none focus:border-emerald-500"
               />
               <button
@@ -456,7 +507,11 @@ export default function MusicRoomModal({
                 Add
               </button>
             </div>
-            {error && <p role="alert" className="text-[11px] text-red-400">{error}</p>}
+            {error && (
+              <p id="music-room-error" role="alert" className="text-[11px] text-red-400">
+                {error}
+              </p>
+            )}
             {joinError && (
               <div role="alert" className="text-[11px] text-red-400">
                 <p>{joinError}</p>

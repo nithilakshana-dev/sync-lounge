@@ -356,6 +356,18 @@ describe('Sync Lounge interaction feedback', () => {
     unmount();
   });
 
+  it('keeps quick-start dismissal persistent for the signed-in user', () => {
+    renderLoggedInApp();
+    expect(screen.getByRole('region', { name: 'Quick start' })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Dismiss' }));
+
+    expect(screen.queryByRole('region', { name: 'Quick start' })).toBeNull();
+    expect(
+      localStorage.getItem(`synclounge_onboarding_dismissed_${loggedInUser.id}`)
+    ).toBe('true');
+  });
+
   it('registers the user room on every socket connection', () => {
     renderLoggedInApp();
     const connectHandler = mocks.socket.on.mock.calls.find(

@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   X,
   Copy,
@@ -29,6 +29,19 @@ export default function ProfileModal({
 
   const [statusMsg, setStatusMsg] = useState({ type: '', text: '' });
   const [saving, setSaving] = useState(false);
+  const [profileErrors, setProfileErrors] = useState({});
+  const [passwordAttempted, setPasswordAttempted] = useState(false);
+  const [toast, setToast] = useState('');
+  const modalRef = useRef(null);
+  const toastTimerRef = useRef(null);
+
+  const passwordRequirements = [
+    { id: 'password-min', text: 'At least 6 characters', met: newPassword.length >= 6 },
+    { id: 'password-max', text: 'No more than 128 characters', met: newPassword.length <= 128 },
+    { id: 'password-match', text: 'Passwords match', met: Boolean(newPassword) && newPassword === confirmPassword },
+  ];
+  const passwordValid = passwordRequirements.every((requirement) => requirement.met) &&
+    (currentUser.is_guest || Boolean(currentPassword));
 
   const handleCopyId = () => {
     navigator.clipboard.writeText(currentUser.username);
@@ -44,6 +57,7 @@ export default function ProfileModal({
   };
 
   const handleCancelAndClose = () => {
+    clearTimeout(toastTimerRef.current);
     if (onPreviewTheme) {
       onPreviewTheme(currentUser.theme || 'dark');
     }
@@ -52,6 +66,15 @@ export default function ProfileModal({
 
   const handleSaveProfile = async (e) => {
     e.preventDefault();
+    const errors = {};
+    if (username.trim().length < 3 || username.trim().length > 20) {
+      errors.username = 'Username must be 3–20 characters.';
+    }
+    if (bio.length > 160) {
+      errors.bio = 'Bio must be 160 characters or fewer.';
+    }
+    setProfileErrors(errors);
+    if (Object.keys(errors).length > 0) return;
     setSaving(true);
     setStatusMsg({ type: '', text: '' });
 
@@ -68,7 +91,9 @@ export default function ProfileModal({
 
       onUpdateUser(data);
       if (onPreviewTheme) onPreviewTheme(null);
-      setStatusMsg({ type: 'success', text: 'Profile and theme confirmed!' });
+      setToast('Profile saved successfully.');
+      clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = setTimeout(() => setToast(''), 3000);
     } catch (err) {
       setStatusMsg({ type: 'error', text: getErrorMessage(err, 'api') });
     } finally {
@@ -79,9 +104,15 @@ export default function ProfileModal({
   const handlePasswordReset = async (e) => {
     e.preventDefault();
     setStatusMsg({ type: '', text: '' });
+    setPasswordAttempted(true);
 
-    if (newPassword !== confirmPassword) {
-      setStatusMsg({ type: 'error', text: 'New passwords do not match.' });
+    if (!passwordValid) {
+      setStatusMsg({
+        type: 'error',
+        text: !currentUser.is_guest && !currentPassword
+          ? 'Enter your current password.'
+          : 'Meet each password requirement before updating.',
+      });
       return;
     }
 
@@ -120,11 +151,74 @@ export default function ProfileModal({
       })
     : 'Today';
 
+  useEffect(() => {
+    const modal = modalRef.current;
+    const previousFocus = document.activeElement;
+    const getFocusableElements = () => Array.from(
+      modal?.querySelectorAll(
+        'a[href], button:not([disabled]), input:not([disabled]), [tabindex]:not([tabindex="-1"])'
+      ) || []
+    );
+    getFocusableElements()[0]?.focus();
+
+    const handleKeyDown = (event) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        handleCancelAndClose();
+        return;
+      }
+      if (event.key !== 'Tab') return;
+      const focusable = getFocusableElements();
+      if (focusable.length === 0) {
+        event.preventDefault();
+        return;
+      }
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      if (event.shiftKey && document.activeElement === first) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
+
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('keydown', handleKeyDown);
+      clearTimeout(toastTimerRef.current);
+      if (previousFocus instanceof HTMLElement) previousFocus.focus();
+    };
+  }, []);
+
   return (
-    <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
-      <div className="w-full max-w-lg bg-zinc-900 border border-zinc-800 rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh] text-zinc-100">
+    <div
+      className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4"
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget) handleCancelAndClose();
+      }}
+    >
+      {toast && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed right-4 top-4 z-[60] rounded-xl border border-emerald-500/30 bg-zinc-900 px-4 py-3 text-sm text-emerald-300 shadow-xl"
+        >
+          {toast}
+        </div>
+      )}
+      <div
+        ref={modalRef}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="account-settings-heading"
+        className="w-full max-w-lg bg-zinc-900 border border-zinc-800 rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh] text-zinc-100"
+      >
         <div className="px-6 py-4 border-b border-zinc-800 flex items-center justify-between">
-          <h2 className="text-lg font-semibold">Account & Settings</h2>
+          <h2 id="account-settings-heading" className="text-lg font-semibold">
+            Account & Settings
+          </h2>
           <button
             onClick={handleCancelAndClose}
             aria-label="Close modal"
@@ -214,9 +308,19 @@ export default function ProfileModal({
                 type="text"
                 value={username}
                 onChange={(e) => setUsername(e.target.value)}
+                aria-label="Unique username"
+                aria-invalid={Boolean(profileErrors.username)}
+                aria-describedby="profile-username-error"
                 maxLength={20}
                 className="w-full bg-zinc-950 border border-zinc-800 rounded-xl px-3.5 py-2.5 text-sm text-zinc-100 focus:outline-none focus:border-emerald-500"
               />
+              <p
+                id="profile-username-error"
+                className="mt-1 min-h-4 text-xs text-red-400"
+                aria-live="polite"
+              >
+                {profileErrors.username || ''}
+              </p>
             </div>
 
             <div>
@@ -228,9 +332,19 @@ export default function ProfileModal({
                 placeholder="Listening to late night lo-fi..."
                 value={bio}
                 onChange={(e) => setBio(e.target.value)}
+                aria-label="Status or bio"
+                aria-invalid={Boolean(profileErrors.bio)}
+                aria-describedby="profile-bio-error"
                 maxLength={160}
                 className="w-full bg-zinc-950 border border-zinc-800 rounded-xl px-3.5 py-2.5 text-sm text-zinc-100 focus:outline-none focus:border-emerald-500"
               />
+              <p
+                id="profile-bio-error"
+                className="mt-1 min-h-4 text-xs text-red-400"
+                aria-live="polite"
+              >
+                {profileErrors.bio || ''}
+              </p>
             </div>
 
             <div>
@@ -288,54 +402,116 @@ export default function ProfileModal({
             </div>
           </form>
 
-          <hr className="border-zinc-800" />
+          <hr className="border-zinc-700" aria-hidden="true" />
 
-          <form onSubmit={handlePasswordReset} className="space-y-3">
-            <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-zinc-400">
-              <Lock className="w-3.5 h-3.5" />
-              {currentUser.is_guest ? 'Set Account Password' : 'Reset Password'}
+          <section aria-labelledby="security-heading" className="space-y-4">
+            <div>
+              <h3
+                id="security-heading"
+                className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-zinc-200"
+              >
+                <Lock className="w-3.5 h-3.5" />
+                Security
+              </h3>
+              <p className="mt-2 rounded-lg border border-amber-500/25 bg-amber-500/5 px-3 py-2 text-xs text-amber-200">
+                Use a unique password and never share it. Security changes are saved immediately.
+              </p>
             </div>
 
-            {!currentUser.is_guest && (
-              <input
-                type="password"
-                placeholder="Current password"
-                value={currentPassword}
-                onChange={(e) => setCurrentPassword(e.target.value)}
-                className="w-full bg-zinc-950 border border-zinc-800 rounded-xl px-3.5 py-2.5 text-sm text-zinc-100 focus:outline-none focus:border-emerald-500"
-              />
-            )}
+            <form onSubmit={handlePasswordReset} className="space-y-3">
+              <h4 className="text-sm font-medium text-zinc-100">
+                {currentUser.is_guest ? 'Set Account Password' : 'Update Password'}
+              </h4>
 
-            <div className="grid grid-cols-2 gap-2.5">
-              <input
-                type="password"
-                placeholder="New password (min 6 chars)"
-                value={newPassword}
-                onChange={(e) => setNewPassword(e.target.value)}
-                className="w-full bg-zinc-950 border border-zinc-800 rounded-xl px-3.5 py-2.5 text-sm text-zinc-100 focus:outline-none focus:border-emerald-500"
-              />
-              <input
-                type="password"
-                placeholder="Confirm new password"
-                value={confirmPassword}
-                onChange={(e) => setConfirmPassword(e.target.value)}
-                className="w-full bg-zinc-950 border border-zinc-800 rounded-xl px-3.5 py-2.5 text-sm text-zinc-100 focus:outline-none focus:border-emerald-500"
-              />
-            </div>
+              {!currentUser.is_guest && (
+                <div>
+                  <label htmlFor="current-password" className="mb-1 block text-xs text-zinc-400">
+                    Current password
+                  </label>
+                  <input
+                    id="current-password"
+                    type="password"
+                    autoComplete="current-password"
+                    value={currentPassword}
+                    onChange={(e) => setCurrentPassword(e.target.value)}
+                    aria-invalid={passwordAttempted && !currentPassword}
+                    aria-describedby="current-password-error"
+                    className="w-full bg-zinc-950 border border-zinc-800 rounded-xl px-3.5 py-2.5 text-sm text-zinc-100 focus:outline-none focus:border-emerald-500"
+                  />
+                  <p id="current-password-error" className="mt-1 min-h-4 text-xs text-red-400">
+                    {passwordAttempted && !currentPassword ? 'Enter your current password.' : ''}
+                  </p>
+                </div>
+              )}
 
-            <button
-              type="submit"
-              disabled={saving || !newPassword}
-              aria-busy={saving}
-              aria-describedby="password-disabled-help"
-              className="w-full bg-zinc-800 hover:bg-zinc-700 disabled:opacity-40 text-zinc-200 font-medium py-2.5 rounded-xl text-sm transition cursor-pointer"
-            >
-              Update Password
-            </button>
-            <p id="password-disabled-help" className="sr-only">
-              Enter a new password to enable Update Password.
-            </p>
-          </form>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <div>
+                  <label htmlFor="new-password" className="mb-1 block text-xs text-zinc-400">
+                    New password
+                  </label>
+                  <input
+                    id="new-password"
+                    type="password"
+                    autoComplete="new-password"
+                    value={newPassword}
+                    onChange={(e) => setNewPassword(e.target.value)}
+                    aria-invalid={passwordAttempted && !passwordRequirements[0].met}
+                    aria-describedby="password-requirements"
+                    className="w-full bg-zinc-950 border border-zinc-800 rounded-xl px-3.5 py-2.5 text-sm text-zinc-100 focus:outline-none focus:border-emerald-500"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="confirm-password" className="mb-1 block text-xs text-zinc-400">
+                    Confirm new password
+                  </label>
+                  <input
+                    id="confirm-password"
+                    type="password"
+                    autoComplete="new-password"
+                    value={confirmPassword}
+                    onChange={(e) => setConfirmPassword(e.target.value)}
+                    aria-invalid={Boolean(confirmPassword) && newPassword !== confirmPassword}
+                    aria-describedby="confirm-password-error"
+                    className="w-full bg-zinc-950 border border-zinc-800 rounded-xl px-3.5 py-2.5 text-sm text-zinc-100 focus:outline-none focus:border-emerald-500"
+                  />
+                  <p id="confirm-password-error" className="mt-1 min-h-4 text-xs text-red-400">
+                    {confirmPassword && newPassword !== confirmPassword
+                      ? 'Passwords do not match.'
+                      : ''}
+                  </p>
+                </div>
+              </div>
+
+              <ul
+                id="password-requirements"
+                aria-label="Password requirements"
+                className="space-y-1 text-xs"
+              >
+                {passwordRequirements.map(({ id, text, met }) => (
+                  <li
+                    key={id}
+                    className={met ? 'text-emerald-400' : 'text-zinc-400'}
+                  >
+                    <span aria-hidden="true" className="mr-2">{met ? '✓' : '○'}</span>
+                    {text}
+                  </li>
+                ))}
+              </ul>
+
+              <button
+                type="submit"
+                disabled={saving || !passwordValid}
+                aria-busy={saving}
+                aria-describedby="password-disabled-help"
+                className="w-full bg-zinc-800 hover:bg-zinc-700 disabled:opacity-40 text-zinc-200 font-medium py-2.5 rounded-xl text-sm transition cursor-pointer"
+              >
+                {saving ? 'Updating...' : 'Update Password'}
+              </button>
+              <p id="password-disabled-help" className="sr-only">
+                Meet all password requirements to enable Update Password.
+              </p>
+            </form>
+          </section>
         </div>
       </div>
     </div>

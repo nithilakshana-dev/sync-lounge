@@ -763,6 +763,15 @@ io.on('connection', (socket) => {
     });
   });
 
+  socket.on('dm:read', ({ readerId, senderId } = {}) => {
+    if (!socket.userId || String(readerId).toLowerCase() !== socket.userId ||
+        !isValidId(senderId) || String(senderId).toLowerCase() === socket.userId) return;
+    io.to(`user:${String(senderId).toLowerCase()}`).emit('dm:seen', {
+      readerId: socket.userId,
+      senderId: String(senderId).toLowerCase(),
+    });
+  });
+
   socket.on('dm:reaction', ({ senderId, receiverId, messageId, emoji, active } = {}) => {
     if (!socket.userId || String(senderId).toLowerCase() !== socket.userId ||
         !isValidId(receiverId) || String(receiverId).toLowerCase() === socket.userId ||

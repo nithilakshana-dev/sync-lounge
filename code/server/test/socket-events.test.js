@@ -100,6 +100,20 @@ test('typing indicators relay only to the intended online user', async () => {
   });
 });
 
+test('read receipts relay to the message sender from the authenticated reader socket', async () => {
+  const sender = await connectUser('qa-read-sender', 'Sender');
+  const reader = await connectUser('qa-read-reader', 'Reader');
+  const seen = waitForEvent(sender.client, 'dm:seen');
+  reader.client.emit('dm:read', {
+    readerId: reader.id,
+    senderId: sender.id,
+  });
+  assert.deepEqual(await seen, {
+    readerId: reader.id,
+    senderId: sender.id,
+  });
+});
+
 test('one of multiple active sockets disconnecting does not mark the user offline', async () => {
   const observer = await connectUser('qa-observer', 'Observer');
   const firstTab = await connectUser('qa-multi-tab', 'MultiTab');

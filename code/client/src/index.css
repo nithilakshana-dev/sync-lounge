@@ -1,8 +1,39 @@
 @import "tailwindcss";
 
+.app-skip-link {
+  position: fixed;
+  top: 0.75rem;
+  left: 0.75rem;
+  z-index: 100;
+  transform: translateY(-160%);
+  border: 1px solid #34d399;
+  border-radius: 0.5rem;
+  background: #09090b;
+  color: #f4f4f5;
+  padding: 0.65rem 0.9rem;
+  font-size: 0.875rem;
+  font-weight: 600;
+  transition: transform 150ms ease;
+}
+
+.app-skip-link:focus-visible {
+  transform: translateY(0);
+}
+
 *:focus-visible {
-  outline: 2px solid #34d399 !important;
-  outline-offset: 2px;
+  outline: 3px solid #6ee7b7 !important;
+  outline-offset: 3px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    scroll-behavior: auto !important;
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
 }
 
 .app-viewport {

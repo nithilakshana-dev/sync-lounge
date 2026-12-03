@@ -142,7 +142,7 @@ describe('ChatBox realtime interactions', () => {
         onBackToInbox={() => {}}
       />
     );
-    expect(screen.getByRole('status')).toHaveTextContent('Loading messages...');
+    expect(screen.getByText('Loading messages...').closest('[role="status"]')).toBeInTheDocument();
     expect(screen.queryByText('Say hello to Bob!')).toBeNull();
 
     act(() => {
@@ -172,5 +172,56 @@ describe('ChatBox realtime interactions', () => {
     expect(screen.queryByText('Loading messages...')).toBeNull();
     expect(screen.getAllByText('One copy only')).toHaveLength(1);
     expect(screen.queryByText('Say hello to Bob!')).toBeNull();
+  });
+
+  it('marks a failed message retrying and seen after a read receipt', () => {
+    let attempts = 0;
+    socket.timeout.mockImplementation(() => ({
+      emit: vi.fn((event, payload, acknowledge) => {
+        if (event !== 'dm:send') return;
+        attempts += 1;
+        emitted.push([event, payload]);
+        if (attempts === 1) {
+          acknowledge(new Error('Temporary failure'));
+          return;
+        }
+        handlers.get('dm:receive')?.({
+          id: 'message-retried',
+          clientTempId: payload.clientTempId,
+          sender_id: currentUser.id,
+          receiver_id: activePeer.id,
+          content: payload.content,
+        });
+        acknowledge(null, { ok: true });
+      }),
+    }));
+
+    render(
+      <ChatBox
+        currentUser={currentUser}
+        activePeer={activePeer}
+        isPeerOnline
+        socket={socket}
+        apiUrl="http://api.test"
+        onStartCall={() => {}}
+        onOpenMusicRoom={() => {}}
+        onBackToInbox={() => {}}
+      />
+    );
+
+    fireEvent.change(screen.getByRole('textbox', { name: 'Message Bob' }), {
+      target: { value: 'Please retry me' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Send message' }));
+    expect(screen.getByRole('alert')).toHaveTextContent('Your message could not be sent.');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    expect(attempts).toBe(2);
+    expect(screen.getByText('Sent')).toBeInTheDocument();
+
+    act(() => {
+      handlers.get('dm:seen')({ readerId: activePeer.id, senderId: currentUser.id });
+    });
+    expect(screen.getByText('Seen')).toBeInTheDocument();
   });
 });

@@ -32,6 +32,9 @@ export default function CallOverlay({
   const localVideoRef = useRef(null);
   const remoteAudioRef = useRef(null);
   const remoteVideoRef = useRef(null);
+  const dialogRef = useRef(null);
+  const callbacksRef = useRef({ onAccept, onReject, onEnd });
+  callbacksRef.current = { onAccept, onReject, onEnd };
   const speakerMuted = Boolean(
     remoteStream &&
     speakerMuteState.stream === remoteStream &&
@@ -63,6 +66,49 @@ export default function CallOverlay({
     setCamOff(!isVideo);
     setMicMuted(false);
   }, [isVideo, localStream]);
+
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    if (!dialog) return undefined;
+    const previousFocus = document.activeElement;
+    const getFocusableElements = () => Array.from(
+      dialog.querySelectorAll('button:not([disabled]), [tabindex]:not([tabindex="-1"])')
+    );
+    getFocusableElements()[0]?.focus();
+
+    const handleKeyDown = (event) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        if (callState === 'incoming') callbacksRef.current.onReject?.();
+        else if (!['declined', 'cancelled', 'timed-out', 'failed'].includes(callState)) {
+          callbacksRef.current.onEnd?.();
+        }
+        return;
+      }
+      if (event.key !== 'Tab') return;
+      const focusable = getFocusableElements();
+      if (focusable.length === 0) {
+        event.preventDefault();
+        dialog.focus();
+        return;
+      }
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      if (event.shiftKey && document.activeElement === first) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
+
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('keydown', handleKeyDown);
+      if (previousFocus instanceof HTMLElement) previousFocus.focus();
+    };
+  }, [callState]);
 
   const showLocalVideo = isVideo && localStream && !camOff &&
     callState !== 'incoming' &&
@@ -153,7 +199,14 @@ export default function CallOverlay({
 
   if (callState === 'incoming') {
     return (
-      <div className="fixed top-5 right-5 z-50 w-80 bg-zinc-900/95 backdrop-blur-md border border-emerald-500/40 rounded-2xl p-4 shadow-2xl animate-slide-in-right">
+      <div
+        role="alertdialog"
+        aria-modal="true"
+        aria-labelledby="incoming-call-title"
+        ref={dialogRef}
+        tabIndex="-1"
+        className="fixed top-5 right-5 z-50 w-80 bg-zinc-900/95 backdrop-blur-md border border-emerald-500/40 rounded-2xl p-4 shadow-2xl animate-slide-in-right"
+      >
         <div className="flex items-center gap-3.5 mb-4">
           <div className="relative flex items-center justify-center w-12 h-12">
             <span className="absolute inset-0 rounded-full bg-emerald-500/30 animate-sonar" />
@@ -162,7 +215,7 @@ export default function CallOverlay({
             </div>
           </div>
           <div>
-            <p className="text-sm font-semibold text-zinc-100">
+            <p id="incoming-call-title" className="text-sm font-semibold text-zinc-100">
               {remoteUser.username}
             </p>
             <p className="text-xs text-emerald-400 flex items-center gap-1.5 mt-0.5">
@@ -203,6 +256,11 @@ export default function CallOverlay({
 
   return (
     <div
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="call-person"
+      ref={dialogRef}
+      tabIndex="-1"
       className={`fixed inset-0 z-50 bg-zinc-950/95 backdrop-blur-md flex flex-col items-center justify-between p-6 ${
         isEnding ? 'animate-modal-exit pointer-events-none' : 'animate-modal-enter'
       }`}
@@ -212,7 +270,7 @@ export default function CallOverlay({
       )}
 
       <div className="text-center mt-2">
-        <h3 className="text-lg font-semibold text-zinc-100">
+        <h3 id="call-person" className="text-lg font-semibold text-zinc-100">
           {remoteUser.username}
         </h3>
         <p
