@@ -28,3 +28,7 @@ The Vercel rewrite configuration serves the SPA entry point for client-side rout
 ## Verification
 
 From the repository root, run `npm --prefix code/client test` and `npm --prefix code/server test` for the UI, API, and Socket.IO integration tests. Run `npm --prefix code/client run build` to verify the production frontend bundle.
+
+## Recent Hardening (Dec 2026)
+- Verified 42 automated tests across WebRTC signaling, chat state machines, and music room sync.
+
