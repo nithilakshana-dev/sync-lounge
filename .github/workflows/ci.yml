@@ -1,0 +1,26 @@
+name: CI Tests
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Install & Test Server
+        working-directory: code/server
+        run: |
+          npm ci
+          npm test
+      - name: Install & Test Client
+        working-directory: code/client
+        run: |
+          npm ci
+          npm test
